@@ -1,0 +1,17 @@
+services:
+  reel-transcriber:
+    build: .
+    container_name: reel-transcriber
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - models:/models
+      - ./cookies.txt:/app/cookies.txt:ro
+    cpus: 2
+    # The VPS has 2 CPUs in total. A low share lets the other bots go first
+    # when they need CPU, and this one still uses whatever is idle.
+    cpu_shares: 256
+    mem_limit: 3g
+
+volumes:
+  models:
