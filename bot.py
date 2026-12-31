@@ -1,4 +1,4 @@
-"""Telegram bot: send a video or a link to one, get a transcript or a voice message."""
+"""Telegram bot: send a video, a link or a recording, get a transcript or audio."""
 
 import asyncio
 import contextlib
@@ -14,6 +14,7 @@ from typing import NamedTuple
 
 import yt_dlp
 from faster_whisper import WhisperModel
+from telegram import Audio as TelegramAudio
 from telegram import (
     Document,
     InlineKeyboardButton,
@@ -23,6 +24,7 @@ from telegram import (
     Update,
     Video,
     VideoNote,
+    Voice,
 )
 from telegram.constants import ChatType, FileSizeLimit
 from telegram.ext import (
@@ -50,6 +52,14 @@ COUNTERS_RE = re.compile(
     r"^(?:[\d.,]+[KMB]?\s+(?:views?|reactions?|comments?|shares?)\s*[·|]\s*)+", re.I
 )
 LOGIN_HINTS = ("login", "log in", "sign in", "cookies", "rate-limit", "empty media")
+
+# Files saved from other apps often arrive without a usable MIME type.
+AUDIO_SUFFIXES = {
+    *(".aac", ".amr", ".flac", ".m4a", ".mp3"),
+    *(".oga", ".ogg", ".opus", ".wav", ".wma"),
+}
+VIDEO_SUFFIXES = {".3gp", ".avi", ".mkv", ".mov", ".mp4", ".webm"}
+Media = Video | VideoNote | Voice | TelegramAudio | Document
 
 TRANSCRIPT = "transcript"
 VOICE = "voice"
@@ -122,15 +132,31 @@ def find_url(message: Message) -> str | None:
     return None
 
 
-def find_video(message: Message) -> Video | VideoNote | Document | None:
-    document = message.document
-    if document and not (document.mime_type or "").startswith("video/"):
-        document = None
-    return message.video or message.video_note or document
+def media_kind(media: Media) -> str | None:
+    """Return "audio", "video", or None for a file that is neither."""
+    if isinstance(media, Voice | TelegramAudio):
+        return "audio"
+    if isinstance(media, Video | VideoNote):
+        return "video"
+    # The name goes first: a saved recording can be labelled video/ogg or worse.
+    suffix = Path(media.file_name or "").suffix.lower()
+    if suffix in AUDIO_SUFFIXES:
+        return "audio"
+    if suffix in VIDEO_SUFFIXES:
+        return "video"
+    kind = (media.mime_type or "").split("/")[0]
+    return kind if kind in ("audio", "video") else None
 
 
-def is_too_big(video: Video | VideoNote | Document) -> bool:
-    return (video.file_size or 0) > FileSizeLimit.FILESIZE_DOWNLOAD
+def find_media(message: Message) -> Media | None:
+    media = message.video or message.video_note or message.voice or message.audio
+    if not media and message.document and media_kind(message.document):
+        media = message.document
+    return media
+
+
+def is_too_big(media: Media) -> bool:
+    return (media.file_size or 0) > FileSizeLimit.FILESIZE_DOWNLOAD
 
 
 def download_audio(url: str, workdir: Path) -> Audio:
@@ -164,10 +190,10 @@ def download_audio(url: str, workdir: Path) -> Audio:
     return Audio(audio, title, info.get("uploader"))
 
 
-async def download_video(video: Video | VideoNote | Document, workdir: Path) -> Audio:
-    file = await video.get_file(read_timeout=60)
-    path = await file.download_to_drive(workdir / "video", read_timeout=60)
-    return Audio(path, Path(getattr(video, "file_name", None) or "").stem)
+async def download_media(media: Media, workdir: Path) -> Audio:
+    file = await media.get_file(read_timeout=60)
+    path = await file.download_to_drive(workdir / "media", read_timeout=60)
+    return Audio(path, Path(getattr(media, "file_name", None) or "").stem)
 
 
 def check_has_audio(path: Path) -> None:
@@ -180,7 +206,7 @@ def check_has_audio(path: Path) -> None:
     if probe.returncode:
         raise UserError("לא הצלחתי לקרוא את הקובץ הזה.")
     if not probe.stdout.strip():
-        raise UserError("אין פסקול בסרטון הזה.")
+        raise UserError("אין קול בקובץ הזה.")
 
 
 def get_duration(path: Path) -> float | None:
@@ -246,13 +272,14 @@ def download_error_text(error: Exception) -> str:
 
 
 async def send_transcript(message: Message, text: str) -> None:
-    if not text:
-        await message.reply_text("לא נמצא דיבור בסרטון.")
-    elif len(text) <= MAX_MESSAGE_CHARS:
-        await message.reply_text(text)
+    # Quote the source, to tell transcripts apart when several files are sent.
+    quote = {"do_quote": True, "allow_sending_without_reply": True}
+    text = text or "לא נמצא דיבור בהקלטה."
+    if len(text) <= MAX_MESSAGE_CHARS:
+        await message.reply_text(text, **quote)
     else:
         await message.reply_document(
-            io.BytesIO(text.encode("utf-8")), filename="transcript.txt"
+            io.BytesIO(text.encode("utf-8")), filename="transcript.txt", **quote
         )
 
 
@@ -288,24 +315,29 @@ async def is_allowed(update: Update) -> bool:
 async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await is_allowed(update):
         await update.message.reply_text(
-            "אפשר לשלוח לי סרטון או קישור לרילס, ולבחור: תמלול, הודעה קולית או נגן."
+            "אפשר לשלוח לי סרטון או קישור לרילס, ולבחור: תמלול, הודעה קולית או נגן.\n\n"
+            "הודעות קוליות וקובצי שמע, גם מוואטסאפ, אני מתמלל מיד."
         )
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.message
-    video, url = find_video(message), find_url(message)
-    if not (video or url) and message.chat.type != ChatType.PRIVATE:
+    media, url = find_media(message), find_url(message)
+    if not (media or url) and message.chat.type != ChatType.PRIVATE:
         return  # ordinary group chatter
     if not await is_allowed(update):
         return
-    if not (video or url):
-        await message.reply_text("אפשר לשלוח לי סרטון או קישור לרילס.")
-    elif video and is_too_big(video) and not url:
+    if not (media or url):
+        await message.reply_text("אפשר לשלוח לי סרטון, הקלטה או קישור לרילס.")
+    elif media and is_too_big(media) and not url:
         await message.reply_text(
-            "הסרטון גדול מ-20MB, וטלגרם לא מאפשרת לבוטים להוריד קבצים כאלה. "
+            "הקובץ גדול מ-20MB, וטלגרם לא מאפשרת לבוטים להוריד קבצים כאלה. "
             "אם יש קישור לסרטון, אפשר לשלוח אותו במקום."
         )
+    elif media and media_kind(media) == "audio" and not is_too_big(media):
+        # A recording is already audio, so there is nothing to choose.
+        status = await message.reply_text("רגע…", do_quote=True)
+        await run_job(message, status, TRANSCRIPT, context.bot_data["model"])
     else:
         # Quoting the message is what lets on_choice find the video again, even
         # after a restart.
@@ -318,6 +350,13 @@ async def on_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer("הבוט הזה פרטי.")
         return
     await query.answer()
+    source = getattr(query.message, "reply_to_message", None)
+    if not source:
+        await context.bot.send_message(
+            query.message.chat.id,
+            "ההודעה המקורית כבר לא זמינה. צריך לשלוח את הסרטון שוב.",
+        )
+        return
 
     # The buttons stay on screen for a moment, so a double tap arrives twice.
     active = context.bot_data.setdefault("active", set())
@@ -326,32 +365,28 @@ async def on_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     active.add(key)
     try:
-        await run_job(query.message, query.data, context.bot_data["model"])
+        await run_job(source, query.message, query.data, context.bot_data["model"])
     finally:
         active.discard(key)
 
 
-async def run_job(status: Message, choice: str, model: WhisperModel) -> None:
-    """Do the work behind a button. The message with the buttons shows progress."""
-    source = getattr(status, "reply_to_message", None)
-    if not source:
-        await status.get_bot().send_message(
-            status.chat.id, "ההודעה המקורית כבר לא זמינה. צריך לשלוח את הסרטון שוב."
-        )
-        return
-    video, url = find_video(source), find_url(source)
-    if video and url and is_too_big(video):
-        video = None
+async def run_job(
+    source: Message, status: Message, choice: str, model: WhisperModel
+) -> None:
+    """Turn the source message into what was chosen. status shows the progress."""
+    media, url = find_media(source), find_url(source)
+    if media and url and is_too_big(media):
+        media = None
 
     try:
         if choice == TRANSCRIPT and job_lock.locked():
-            await status.edit_text("בתור: סרטון אחר בתמלול כרגע.")
+            await status.edit_text("בתור: תמלול אחר רץ כרגע.")
         async with job_lock if choice == TRANSCRIPT else contextlib.nullcontext():
             with tempfile.TemporaryDirectory() as tmp:
                 workdir = Path(tmp)
                 await status.edit_text("מוריד…")
-                if video:
-                    audio = await download_video(video, workdir)
+                if media:
+                    audio = await download_media(media, workdir)
                     await asyncio.to_thread(check_has_audio, audio.path)
                 else:
                     audio = await asyncio.to_thread(download_audio, url, workdir)
@@ -373,7 +408,7 @@ async def run_job(status: Message, choice: str, model: WhisperModel) -> None:
         log.warning("Download failed for %s: %s", url, error)
         await status.edit_text(download_error_text(error))
     except Exception:
-        log.exception("Job failed (%s, %s)", choice, url or "uploaded video")
+        log.exception("Job failed (%s, %s)", choice, url or "uploaded file")
         await status.edit_text("משהו השתבש. הפרטים בלוג של הבוט.")
 
 
@@ -382,12 +417,15 @@ def build_app(token: str, model: WhisperModel) -> Application:
     app.bot_data["model"] = model
     new_message = filters.UpdateType.MESSAGE
     app.add_handler(CommandHandler("start", on_start, filters=new_message))
-    video = filters.VIDEO | filters.VIDEO_NOTE | filters.Document.VIDEO
-    content = video | filters.TEXT | filters.CAPTION
-    app.add_handler(
-        MessageHandler(new_message & content & ~filters.COMMAND, on_message)
-    )
+    video = filters.VIDEO | filters.VIDEO_NOTE
+    audio = filters.VOICE | filters.AUDIO
+    content = video | audio | filters.Document.ALL | filters.TEXT | filters.CAPTION
     # block=False keeps the bot responsive while a job is running.
+    app.add_handler(
+        MessageHandler(
+            new_message & content & ~filters.COMMAND, on_message, block=False
+        )
+    )
     app.add_handler(CallbackQueryHandler(on_choice, block=False))
     return app
 

@@ -9,6 +9,9 @@ TikTok, or any site yt-dlp supports), and pick what you get back:
 - **🎧 נגן**: the sound as an audio file, which opens in Telegram's music player
   and can be moved back and forth.
 
+Voice messages and audio files, including ones saved from WhatsApp, are transcribed
+right away.
+
 Long recordings get a lower quality so they fit Telegram's 50 MB limit: up to about
 6 hours as a voice message and 4 hours in the player.
 

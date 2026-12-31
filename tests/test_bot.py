@@ -229,9 +229,65 @@ def test_stranger_is_refused(telegram, site):
     assert not telegram.named("getFile")
 
 
-def test_group_chatter_is_ignored(telegram):
-    run({"message": message(chat_type="supergroup", text="hello")})
+def document(name=None, mime_type=None):
+    return {
+        "document": {
+            "file_id": "file",
+            "file_unique_id": "u",
+            "file_name": name,
+            "mime_type": mime_type,
+        }
+    }
+
+
+@pytest.mark.parametrize("content", [{"text": "hello"}, document("a.pdf")])
+def test_group_chatter_is_ignored(telegram, content):
+    run({"message": message(chat_type="supergroup", **content)})
     assert not telegram.texts()
+
+
+def test_other_files_get_an_explanation(telegram):
+    run({"message": message(**document("a.pdf", "application/pdf"))})
+    (text,) = telegram.texts()
+    assert "אפשר לשלוח לי" in text
+
+
+RECORDING = {"file_id": "file", "file_unique_id": "u", "duration": 1}
+
+
+@pytest.mark.parametrize(
+    "content, codec",
+    [
+        ({"voice": RECORDING}, ["-c:a", "libopus", "-f", "ogg"]),
+        ({"audio": RECORDING}, ["-c:a", "libmp3lame", "-f", "mp3"]),
+        (document("PTT-1.opus"), ["-c:a", "libopus", "-f", "ogg"]),
+        (document("a.OGG", "video/ogg"), ["-c:a", "libopus", "-f", "ogg"]),
+        (document("a.m4a", "application/octet-stream"), ["-c:a", "aac", "-f", "ipod"]),
+        (document("a.aac"), ["-c:a", "aac", "-f", "adts"]),
+        (document(None, "audio/wav"), ["-f", "wav"]),
+    ],
+    ids=["voice", "audio", "opus", "ogg", "m4a", "aac", "no name"],
+)
+def test_recording_is_transcribed_right_away(telegram, site, tmp_path, content, codec):
+    path = tmp_path / "recording"
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-i", str(site.root / "reel.mp4")]
+        + ["-vn", *codec, str(path)],
+        check=True,
+    )
+    telegram.files["file"] = path.read_bytes()
+    run({"message": message(**content)})
+    sent = telegram.named("sendMessage")
+    assert all("reply_markup" not in params for params in sent)
+    assert sent[-1]["text"] == FakeModel.text
+    assert sent[-1]["reply_parameters"]["message_id"] == 10
+    assert telegram.named("deleteMessage")
+
+
+def test_broken_recording_is_reported(telegram):
+    telegram.files["file"] = b"not audio"
+    run({"message": message(**document("a.opus"))})
+    assert "לא הצלחתי לקרוא" in telegram.texts()[-1]
 
 
 # Doing the job
@@ -323,7 +379,7 @@ def test_double_tap_runs_once(telegram, source):
 def test_silent_video(telegram, site, choice):
     telegram.files["silent.mp4"] = (site.root / "silent.mp4").read_bytes()
     run(tap(choice, message(video=video("silent.mp4"))))
-    assert "אין פסקול" in telegram.texts()[-1]
+    assert "אין קול" in telegram.texts()[-1]
 
 
 def test_failed_download_is_reported(telegram, site):
