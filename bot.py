@@ -55,6 +55,11 @@ CHOICES = InlineKeyboardMarkup.from_row(
     ]
 )
 
+MAX_VOICE_BYTES = int(FileSizeLimit.FILESIZE_UPLOAD)
+MAX_VOICE_BITRATE = 64_000
+MIN_VOICE_BITRATE = 16_000  # speech is still clear here, music is not
+TOO_LONG = "ההקלטה ארוכה מדי להודעה קולית: גם באיכות נמוכה היא מעל 50MB."
+
 # Transcription uses all the CPU the bot has, so only one runs at a time.
 job_lock = asyncio.Lock()
 
@@ -138,17 +143,41 @@ def check_has_audio(path: Path) -> None:
         raise UserError("אין פסקול בסרטון הזה.")
 
 
+def voice_bitrate(source: Path) -> int:
+    """Pick the best bitrate that keeps the voice message within Telegram's limit."""
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration"]
+        + ["-of", "csv=p=0", str(source)],
+        capture_output=True,
+        text=True,
+    )
+    try:
+        seconds = float(probe.stdout)
+    except ValueError:  # some files don't state their duration
+        return MAX_VOICE_BITRATE
+    # Leave 10% for the Ogg container and for bitrate swings.
+    fits = int(MAX_VOICE_BYTES * 8 * 0.9 / max(seconds, 1))
+    if fits < MIN_VOICE_BITRATE:
+        raise UserError(TOO_LONG)
+    return min(fits, MAX_VOICE_BITRATE)
+
+
 def make_voice(source: Path, workdir: Path) -> Path:
     """Convert to Ogg/Opus, the only format Telegram shows as a voice message."""
     voice = workdir / "voice.ogg"
+    bitrate = voice_bitrate(source)
     subprocess.run(
         ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(source)]
         + ["-vn", "-map_metadata", "-1"]
-        + ["-c:a", "libopus", "-b:a", "64k", "-ac", "1", str(voice)],
+        # Plain VBR can overshoot the bitrate by more than voice_bitrate allows for.
+        + ["-c:a", "libopus", "-b:a", str(bitrate), "-vbr", "constrained"]
+        + ["-compression_level", "5", "-ac", "1", str(voice)],
         check=True,
     )
-    if voice.stat().st_size > FileSizeLimit.FILESIZE_UPLOAD:
-        raise UserError("ההקלטה ארוכה מדי להודעה קולית בטלגרם (מעל 50MB).")
+    size = voice.stat().st_size
+    log.info("Voice message: %.1f MB at %d kbps", size / 1e6, bitrate // 1000)
+    if size > MAX_VOICE_BYTES:
+        raise UserError(TOO_LONG)
     return voice
 
 

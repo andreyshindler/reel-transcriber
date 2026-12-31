@@ -259,6 +259,33 @@ def test_voice(telegram, source, tmp_path):
     assert telegram.named("deleteMessage")
 
 
+@pytest.fixture(scope="session")
+def long_audio(tmp_path_factory):
+    path = tmp_path_factory.mktemp("long") / "audio.mp3"
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-f", "lavfi"]
+        + ["-i", "anoisesrc=duration=60:amplitude=0.3", str(path)],
+        check=True,
+    )
+    return path
+
+
+@pytest.mark.parametrize("limit", [300_000, 150_000])
+def test_long_voice_is_squeezed_under_the_limit(
+    monkeypatch, tmp_path, long_audio, limit
+):
+    # At the normal bitrate, a minute takes about 480 KB.
+    monkeypatch.setattr(bot, "MAX_VOICE_BYTES", limit)
+    size = bot.make_voice(long_audio, tmp_path).stat().st_size
+    assert limit * 0.7 < size <= limit
+
+
+def test_hopelessly_long_voice_is_refused(monkeypatch, tmp_path, long_audio):
+    monkeypatch.setattr(bot, "MAX_VOICE_BYTES", 100_000)
+    with pytest.raises(bot.UserError):
+        bot.make_voice(long_audio, tmp_path)
+
+
 def test_double_tap_runs_once(telegram, source):
     run(tap(bot.VOICE, source), tap(bot.VOICE, source))
     assert len(telegram.named("sendVoice")) == 1

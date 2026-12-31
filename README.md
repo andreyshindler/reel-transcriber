@@ -5,7 +5,8 @@ TikTok, or any site yt-dlp supports), and pick what you get back:
 
 - **📝 תמלול**: the transcript. Transcription runs locally on the CPU with
   faster-whisper. Over 3,500 characters it arrives as `transcript.txt`.
-- **🎙 הודעה קולית**: the sound of the video as a voice message.
+- **🎙 הודעה קולית**: the sound of the video as a voice message. Long recordings
+  get a lower quality so they fit Telegram's 50 MB limit, up to about 6 hours.
 
 Telegram lets bots download files of up to 20 MB. For a bigger video, send a link.
 
