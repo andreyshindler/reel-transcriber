@@ -382,6 +382,8 @@ def transcribe(model: WhisperModel, audio: Path, job: Job) -> str:
             language=language,
             beam_size=5,
             vad_filter=True,
+            # With the previous text as context, Whisper skipped half sentences.
+            condition_on_previous_text=False,
         )
         # segments is a generator: the transcription itself happens in this loop.
         for segment in segments:
