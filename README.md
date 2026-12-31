@@ -78,8 +78,8 @@ The checkout must be on `main`, and `.deploy/` is created by the first manual ru
 
 If a build fails, the running bot is left alone. If the new version does not connect to
 Telegram, the previous one comes back (also after changes to `docker-compose.yml`, which
-are not undone). Either way the first user in `ALLOWED_USER_IDS` gets one message on
-Telegram, and another when an update succeeds again. To see that messages arrive:
+are not undone). The first user in `ALLOWED_USER_IDS` gets a message on Telegram about
+each update, without a sound, and one about each problem. To see that messages arrive:
 
 ```sh
 ./scripts/auto-deploy.sh --test-alert

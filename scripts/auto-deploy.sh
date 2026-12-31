@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Deploys origin/main when it has changed, and the newest yt-dlp once a week. Meant
 # for cron: silent when idle. Waits while the bot is working on something.
-# If the new version does not start, it brings back the previous one. Failures are
-# sent to the owner on Telegram. To try that: auto-deploy.sh --test-alert
+# If the new version does not start, it brings back the previous one. Updates and
+# failures are sent to the owner on Telegram. To try that: auto-deploy.sh --test-alert
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -14,7 +14,8 @@ log() { echo "$(date '+%F %T') $*"; }
 
 setting() { sed -n "s/^$1=//p" .env | tail -n 1 | tr -d "\"' \r"; }
 
-# Message the first user in ALLOWED_USER_IDS. A failure to send is only logged.
+# send <text> [<silent: true or false>]: message the first user in ALLOWED_USER_IDS. A failure to send
+# is only logged.
 send() {
     local token chat
     token=$(setting TELEGRAM_BOT_TOKEN)
@@ -22,10 +23,11 @@ send() {
     # The address holds the token, so pass it where "ps" does not show it.
     if printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" |
         curl --silent --show-error --fail --max-time 30 --output /dev/null \
-            --config - --data "chat_id=$chat" --data-urlencode "text=$1"; then
-        log "Sent an alert on Telegram"
+            --config - --data "chat_id=$chat" \
+            --data "disable_notification=${2:-false}" --data-urlencode "text=$1"; then
+        log "Sent a message on Telegram"
     else
-        log "Could not send an alert on Telegram"
+        log "Could not send a message on Telegram"
         return 1
     fi
 }
@@ -126,6 +128,10 @@ if busy; then
     exit 0
 fi
 
+yt_dlp_version() { docker exec "$bot" yt-dlp --version 2>/dev/null || true; }
+old_yt_dlp=$(yt_dlp_version)
+old_sha=$(cut -d' ' -f1 .deploy/deployed 2>/dev/null) || old_sha=
+
 if ! docker compose up -d || ! started; then
     log "The new version did not start. Its last lines:"
     docker logs --tail 20 "$bot" 2>&1 || true
@@ -148,7 +154,16 @@ echo "$target" >.deploy/deployed
 rm -f .deploy/failed
 docker image prune --force --filter label=project=reel-transcriber >/dev/null || true
 log "Deployed $version"
-if [ -f .deploy/alerted ]; then
-    send "✅ העדכון של הבוט הצליח, והתקלה הקודמת נפתרה." || true
-    rm -f .deploy/alerted
+
+new_yt_dlp=$(yt_dlp_version)
+text="✅ הבוט עודכן ועובד."
+if [ "$old_yt_dlp" = "$new_yt_dlp" ]; then
+    text+=$'\n'"רכיב ההורדה (yt-dlp) נשאר בגרסה $new_yt_dlp"
+else
+    text+=$'\n'"רכיב ההורדה (yt-dlp) עודכן לגרסה $new_yt_dlp${old_yt_dlp:+ (הקודמת: $old_yt_dlp)}"
 fi
+[ "$old_sha" = "$sha" ] || text+=$'\n'"עלו גם שינויים בבוט עצמו."
+[ ! -f .deploy/alerted ] || text+=$'\n'"התקלה הקודמת בעדכון נפתרה."
+rm -f .deploy/alerted
+# The weekly update runs at midnight, so do not make a sound.
+send "$text" true || true
