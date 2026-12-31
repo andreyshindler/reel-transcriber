@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 import yt_dlp
 from faster_whisper import WhisperModel
@@ -48,17 +49,18 @@ LOGIN_HINTS = ("login", "log in", "sign in", "cookies", "rate-limit", "empty med
 
 TRANSCRIPT = "transcript"
 VOICE = "voice"
-CHOICES = InlineKeyboardMarkup.from_row(
+TRACK = "track"
+CHOICES = InlineKeyboardMarkup(
     [
-        InlineKeyboardButton("📝 תמלול", callback_data=TRANSCRIPT),
-        InlineKeyboardButton("🎙 הודעה קולית", callback_data=VOICE),
+        [InlineKeyboardButton("📝 תמלול", callback_data=TRANSCRIPT)],
+        [
+            InlineKeyboardButton("🎙 הודעה קולית", callback_data=VOICE),
+            InlineKeyboardButton("🎧 נגן", callback_data=TRACK),
+        ],
     ]
 )
 
-MAX_VOICE_BYTES = int(FileSizeLimit.FILESIZE_UPLOAD)
-MAX_VOICE_BITRATE = 64_000
-MIN_VOICE_BITRATE = 16_000  # speech is still clear here, music is not
-TOO_LONG = "ההקלטה ארוכה מדי להודעה קולית: גם באיכות נמוכה היא מעל 50MB."
+MAX_UPLOAD_BYTES = int(FileSizeLimit.FILESIZE_UPLOAD)
 
 # Transcription uses all the CPU the bot has, so only one runs at a time.
 job_lock = asyncio.Lock()
@@ -66,6 +68,30 @@ job_lock = asyncio.Lock()
 
 class UserError(Exception):
     """A failure whose text is shown to the user as is."""
+
+
+class AudioFormat(NamedTuple):
+    suffix: str
+    codec: tuple[str, ...]
+    # The lowest bitrate is where speech is still clear. Music suffers earlier.
+    min_bitrate: int
+    max_bitrate: int
+
+
+# Telegram shows Ogg/Opus as a voice message, and M4A in its music player, which
+# has a seek bar.
+FORMATS = {
+    VOICE: AudioFormat(
+        ".ogg",
+        # Plain VBR can overshoot the bitrate by more than pick_bitrate allows for.
+        ("-c:a", "libopus", "-vbr", "constrained", "-compression_level", "5"),
+        16_000,
+        64_000,
+    ),
+    TRACK: AudioFormat(
+        ".m4a", ("-c:a", "aac", "-movflags", "+faststart"), 24_000, 96_000
+    ),
+}
 
 
 def parse_user_ids(raw: str) -> frozenset[int]:
@@ -97,7 +123,8 @@ def is_too_big(video: Video | VideoNote | Document) -> bool:
     return (video.file_size or 0) > FileSizeLimit.FILESIZE_DOWNLOAD
 
 
-def download_audio(url: str, workdir: Path) -> Path:
+def download_audio(url: str, workdir: Path) -> tuple[Path, str | None]:
+    """Return the audio file and the video's title."""
     options = {
         "format": "bestaudio/best",
         "outtmpl": str(workdir / "audio.%(ext)s"),
@@ -117,12 +144,14 @@ def download_audio(url: str, workdir: Path) -> Path:
         options["cookiefile"] = str(cookies)
 
     with yt_dlp.YoutubeDL(options) as ydl:
-        ydl.extract_info(url, download=True)
+        info = ydl.extract_info(url, download=True)
 
     audio = workdir / "audio.mp3"
     if not audio.exists():
         raise yt_dlp.utils.DownloadError("No video or audio found at this link")
-    return audio
+    if info.get("entries"):  # the one item taken from a playlist or carousel
+        info = info["entries"][0]
+    return audio, info.get("title")
 
 
 async def download_video(video: Video | VideoNote | Document, workdir: Path) -> Path:
@@ -143,42 +172,45 @@ def check_has_audio(path: Path) -> None:
         raise UserError("אין פסקול בסרטון הזה.")
 
 
-def voice_bitrate(source: Path) -> int:
-    """Pick the best bitrate that keeps the voice message within Telegram's limit."""
+def get_duration(path: Path) -> float | None:
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration"]
-        + ["-of", "csv=p=0", str(source)],
+        + ["-of", "csv=p=0", str(path)],
         capture_output=True,
         text=True,
     )
     try:
-        seconds = float(probe.stdout)
+        return float(probe.stdout)
     except ValueError:  # some files don't state their duration
-        return MAX_VOICE_BITRATE
-    # Leave 10% for the Ogg container and for bitrate swings.
-    fits = int(MAX_VOICE_BYTES * 8 * 0.9 / max(seconds, 1))
-    if fits < MIN_VOICE_BITRATE:
-        raise UserError(TOO_LONG)
-    return min(fits, MAX_VOICE_BITRATE)
+        return None
 
 
-def make_voice(source: Path, workdir: Path) -> Path:
-    """Convert to Ogg/Opus, the only format Telegram shows as a voice message."""
-    voice = workdir / "voice.ogg"
-    bitrate = voice_bitrate(source)
+def pick_bitrate(audio_format: AudioFormat, seconds: float | None) -> int:
+    """Pick the best bitrate that keeps the file within Telegram's limit."""
+    if not seconds:
+        return audio_format.max_bitrate
+    # Leave 10% for the container and for bitrate swings.
+    fits = int(MAX_UPLOAD_BYTES * 8 * 0.9 / seconds)
+    if fits < audio_format.min_bitrate:
+        raise UserError("ההקלטה ארוכה מדי לטלגרם: גם באיכות נמוכה היא מעל 50MB.")
+    return min(fits, audio_format.max_bitrate)
+
+
+def convert(source: Path, workdir: Path, choice: str) -> Path:
+    audio_format = FORMATS[choice]
+    bitrate = pick_bitrate(audio_format, get_duration(source))
+    output = workdir / f"output{audio_format.suffix}"
     subprocess.run(
         ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(source)]
-        + ["-vn", "-map_metadata", "-1"]
-        # Plain VBR can overshoot the bitrate by more than voice_bitrate allows for.
-        + ["-c:a", "libopus", "-b:a", str(bitrate), "-vbr", "constrained"]
-        + ["-compression_level", "5", "-ac", "1", str(voice)],
+        + ["-vn", "-map_metadata", "-1", *audio_format.codec]
+        + ["-b:a", str(bitrate), "-ac", "1", str(output)],
         check=True,
     )
-    size = voice.stat().st_size
-    log.info("Voice message: %.1f MB at %d kbps", size / 1e6, bitrate // 1000)
-    if size > MAX_VOICE_BYTES:
-        raise UserError(TOO_LONG)
-    return voice
+    size = output.stat().st_size
+    log.info("Made %s: %.1f MB at %d kbps", choice, size / 1e6, bitrate // 1000)
+    if size > MAX_UPLOAD_BYTES:
+        raise UserError("ההקלטה גדולה מדי לטלגרם (מעל 50MB).")
+    return output
 
 
 def transcribe(model: WhisperModel, audio: Path) -> str:
@@ -213,6 +245,24 @@ async def send_transcript(message: Message, text: str) -> None:
         )
 
 
+async def send_audio(
+    message: Message, choice: str, audio: Path, title: str | None
+) -> None:
+    timeouts = {"write_timeout": 120, "read_timeout": 60}
+    if choice == VOICE:
+        await message.reply_voice(audio, **timeouts)
+        return
+    title = title or "הקלטה"
+    await message.reply_audio(
+        audio,
+        title=title[:100],
+        filename=f"{title[:60]}.m4a",
+        # The seek bar needs the duration.
+        duration=round(get_duration(audio) or 0) or None,
+        **timeouts,
+    )
+
+
 async def is_allowed(update: Update) -> bool:
     user = update.effective_user
     if user and user.id in ALLOWED_USER_IDS:
@@ -227,7 +277,7 @@ async def is_allowed(update: Update) -> bool:
 async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await is_allowed(update):
         await update.message.reply_text(
-            "אפשר לשלוח לי סרטון או קישור לרילס, ולבחור בין תמלול להודעה קולית."
+            "אפשר לשלוח לי סרטון או קישור לרילס, ולבחור: תמלול, הודעה קולית או נגן."
         )
 
 
@@ -291,18 +341,19 @@ async def run_job(status: Message, choice: str, model: WhisperModel) -> None:
                 await status.edit_text("מוריד…")
                 if video:
                     audio = await download_video(video, workdir)
+                    title = Path(getattr(video, "file_name", None) or "").stem
                     await asyncio.to_thread(check_has_audio, audio)
                 else:
-                    audio = await asyncio.to_thread(download_audio, url, workdir)
+                    audio, title = await asyncio.to_thread(download_audio, url, workdir)
 
-                if choice == VOICE:
-                    await status.edit_text("מכין הודעה קולית…")
-                    voice = await asyncio.to_thread(make_voice, audio, workdir)
-                    await source.reply_voice(voice, write_timeout=120, read_timeout=60)
-                else:
+                if choice == TRANSCRIPT:
                     await status.edit_text("מתמלל…")
                     text = await asyncio.to_thread(transcribe, model, audio)
                     await send_transcript(source, text)
+                else:
+                    await status.edit_text("מכין את ההקלטה…")
+                    output = await asyncio.to_thread(convert, audio, workdir, choice)
+                    await send_audio(source, choice, output, title)
         await status.delete()
     except UserError as error:
         await status.edit_text(str(error))

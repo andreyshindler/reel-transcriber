@@ -206,11 +206,12 @@ def is_opus_voice(data, tmp_path):
     ],
     ids=["link", "video", "video file", "round video", "big video with link"],
 )
-def test_offers_both_choices(telegram, content):
+def test_offers_all_choices(telegram, content):
     run({"message": message(**content)})
     (sent,) = telegram.named("sendMessage")
-    buttons = sent["reply_markup"]["inline_keyboard"][0]
-    assert [b["callback_data"] for b in buttons] == [bot.TRANSCRIPT, bot.VOICE]
+    buttons = [b for row in sent["reply_markup"]["inline_keyboard"] for b in row]
+    choices = [bot.TRANSCRIPT, bot.VOICE, bot.TRACK]
+    assert [b["callback_data"] for b in buttons] == choices
     assert sent["reply_parameters"]["message_id"] == 10
 
 
@@ -259,6 +260,28 @@ def test_voice(telegram, source, tmp_path):
     assert telegram.named("deleteMessage")
 
 
+def test_track(telegram, source, tmp_path):
+    run(tap(bot.TRACK, source))
+    (sent,) = telegram.named("sendAudio")
+    filename, data, mime_type = sent["upload"]
+    linked = "text" in source
+    assert sent["title"] == ("reel" if linked else "הקלטה")
+    assert filename == f"{sent['title']}.m4a"
+    assert int(sent["duration"]) == 1
+    path = tmp_path / "sent.m4a"
+    path.write_bytes(data)
+    assert bot.get_duration(path) == pytest.approx(1, abs=0.1)
+    assert data.index(b"moov") < data.index(b"mdat")  # can seek while streaming
+    assert telegram.named("deleteMessage")
+
+
+def test_track_is_named_after_an_uploaded_file(telegram, site):
+    telegram.files["reel.mp4"] = (site.root / "reel.mp4").read_bytes()
+    named = {**video(), "file_name": "הרצאה.mp4"}
+    run(tap(bot.TRACK, message(video=named)))
+    assert telegram.named("sendAudio")[0]["title"] == "הרצאה"
+
+
 @pytest.fixture(scope="session")
 def long_audio(tmp_path_factory):
     path = tmp_path_factory.mktemp("long") / "audio.mp3"
@@ -270,20 +293,24 @@ def long_audio(tmp_path_factory):
     return path
 
 
-@pytest.mark.parametrize("limit", [300_000, 150_000])
-def test_long_voice_is_squeezed_under_the_limit(
-    monkeypatch, tmp_path, long_audio, limit
+@pytest.mark.parametrize("choice", [bot.VOICE, bot.TRACK])
+@pytest.mark.parametrize("limit", [400_000, 210_000])
+def test_long_recording_is_squeezed_under_the_limit(
+    monkeypatch, tmp_path, long_audio, limit, choice
 ):
-    # At the normal bitrate, a minute takes about 480 KB.
-    monkeypatch.setattr(bot, "MAX_VOICE_BYTES", limit)
-    size = bot.make_voice(long_audio, tmp_path).stat().st_size
+    # At the normal bitrates, a minute takes about 480 KB or more.
+    monkeypatch.setattr(bot, "MAX_UPLOAD_BYTES", limit)
+    size = bot.convert(long_audio, tmp_path, choice).stat().st_size
     assert limit * 0.7 < size <= limit
 
 
-def test_hopelessly_long_voice_is_refused(monkeypatch, tmp_path, long_audio):
-    monkeypatch.setattr(bot, "MAX_VOICE_BYTES", 100_000)
+@pytest.mark.parametrize("choice", [bot.VOICE, bot.TRACK])
+def test_hopelessly_long_recording_is_refused(
+    monkeypatch, tmp_path, long_audio, choice
+):
+    monkeypatch.setattr(bot, "MAX_UPLOAD_BYTES", 100_000)
     with pytest.raises(bot.UserError):
-        bot.make_voice(long_audio, tmp_path)
+        bot.convert(long_audio, tmp_path, choice)
 
 
 def test_double_tap_runs_once(telegram, source):
@@ -291,7 +318,7 @@ def test_double_tap_runs_once(telegram, source):
     assert len(telegram.named("sendVoice")) == 1
 
 
-@pytest.mark.parametrize("choice", [bot.TRANSCRIPT, bot.VOICE])
+@pytest.mark.parametrize("choice", [bot.TRANSCRIPT, bot.VOICE, bot.TRACK])
 def test_silent_video(telegram, site, choice):
     telegram.files["silent.mp4"] = (site.root / "silent.mp4").read_bytes()
     run(tap(choice, message(video=video("silent.mp4"))))
@@ -363,7 +390,8 @@ def test_cookies_file_is_left_alone(site, tmp_path, cookies):
         bot.COOKIES_FILE.chmod(0o444)
     workdir = tmp_path / "work"
     workdir.mkdir()
-    assert bot.download_audio(f"{site.url}/reel.mp4", workdir).suffix == ".mp3"
+    audio, title = bot.download_audio(f"{site.url}/reel.mp4", workdir)
+    assert (audio.suffix, title) == (".mp3", "reel")
     if cookies is not None:
         assert bot.COOKIES_FILE.read_text() == cookies
 
