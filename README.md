@@ -12,6 +12,9 @@ TikTok, or any site yt-dlp supports), and pick what you get back:
 Voice messages and audio files, including ones saved from WhatsApp, are transcribed
 right away.
 
+While it works, the bot shows the progress and a **✖️ ביטול** button. An hour of
+speech takes roughly 40 to 60 minutes on 2 CPUs, and transcripts run one at a time.
+
 Long recordings get a lower quality so they fit Telegram's 50 MB limit: up to about
 6 hours as a voice message and 4 hours in the player.
 
@@ -47,9 +50,21 @@ If Instagram refuses a download, give the bot a login:
 
 Cookies are a login: never commit or share them. Git ignores `cookies.txt`.
 
+## Summaries (optional)
+
+With an `ANTHROPIC_API_KEY` in `.env`, transcripts over 1,000 characters get a
+**✨ סיכום** button. Only when you tap it, that transcript is sent to the Claude API,
+which is paid and separate from a Claude subscription. After changing `.env`, run
+`docker compose up -d`.
+
+`SUMMARY_MODEL` picks the model. The default, Claude Opus 5.6, needs an account with
+the standard 30-day data retention. If a safety filter declines a transcript, the API
+passes the request to another Claude model.
+
 ## Automatic updates
 
-`scripts/auto-deploy.sh` rebuilds and restarts the bot when `main` changes. Run it
+`scripts/auto-deploy.sh` rebuilds and restarts the bot when `main` changes, and once a
+week to get the newest yt-dlp. It waits while the bot is working on something. Run it
 from cron:
 
 ```sh
@@ -70,8 +85,8 @@ To remove the access, delete that line and reload nginx.
 
 ## Maintenance
 
-- **Downloads stop working:** sites change often. Get the newest yt-dlp with
-  `docker compose build --no-cache && docker compose up -d`.
+- **Downloads stop working:** sites change often. Get the newest yt-dlp without
+  waiting for the weekly update: `docker compose build --no-cache && docker compose up -d`.
 - **Too slow:** set `WHISPER_MODEL=small` or `medium` in `.env`, then run
   `docker compose up -d`. Both are less accurate, above all in Hebrew.
 

@@ -11,12 +11,14 @@ import json
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yt_dlp
 from telegram import Update
+from telegram.error import NetworkError
 from telegram.ext import Application
 from telegram.request import BaseRequest
 
@@ -33,6 +35,7 @@ class FakeTelegram(BaseRequest):
     def __init__(self):
         self.calls = []
         self.files = {}
+        self.failures = {}  # how many times each method should lose its connection
 
     read_timeout = 5
 
@@ -46,6 +49,9 @@ class FakeTelegram(BaseRequest):
         if "/file/bot" in url:
             return 200, self.files[url.rsplit("/", 1)[1]]
         name = url.rsplit("/", 1)[1]
+        if self.failures.get(name):
+            self.failures[name] -= 1
+            raise NetworkError("Bad Gateway")
         params = dict(request_data.parameters) if request_data else {}
         if request_data and request_data.multipart_data:
             params["upload"] = next(iter(request_data.multipart_data.values()))
@@ -58,7 +64,11 @@ class FakeTelegram(BaseRequest):
         elif name in ("answerCallbackQuery", "deleteMessage"):
             result = True
         else:
-            result = {"message_id": 500, "date": 0, "chat": {"id": 1, "type": "private"}}
+            result = {
+                "message_id": 500,
+                "date": 0,
+                "chat": {"id": 1, "type": "private"},
+            }
         return 200, json.dumps({"ok": True, "result": result}).encode()
 
     def named(self, name):
@@ -71,12 +81,12 @@ class FakeTelegram(BaseRequest):
 class FakeModel:
     text = "שלום world"
 
-    def transcribe(self, path, **kwargs):
-        from faster_whisper.audio import decode_audio
-
-        assert len(decode_audio(path)) >= 16000
-        segments = (SimpleNamespace(text=f" {word}") for word in self.text.split())
-        return segments, SimpleNamespace(duration=1, language="he")
+    def transcribe(self, samples, **kwargs):
+        assert len(samples) >= 14000
+        segments = (
+            SimpleNamespace(text=f" {word}", end=0.5) for word in self.text.split()
+        )
+        return segments, SimpleNamespace(language="he")
 
 
 @pytest.fixture(autouse=True)
@@ -84,6 +94,9 @@ def settings(monkeypatch, tmp_path):
     monkeypatch.setattr(bot, "ALLOWED_USER_IDS", frozenset({OWNER}))
     monkeypatch.setattr(bot, "COOKIES_FILE", tmp_path / "cookies.txt")
     monkeypatch.setattr(bot, "job_lock", asyncio.Lock())
+    monkeypatch.setattr(bot, "PROGRESS_INTERVAL", 0.02)
+    monkeypatch.setattr(bot, "BUSY_FILE", tmp_path / "busy")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
 
 @pytest.fixture
@@ -161,9 +174,11 @@ def tap(choice, source, user=OWNER):
     }
 
 
-def run(*updates, model=None, during=None):
+def run(*updates, model=None, during=None, on_app=None):
     async def go():
         app = bot.build_app("1:test", model or FakeModel())
+        if on_app:
+            on_app(app)
         async with app:
             await app.start()
             for number, update in enumerate(updates):
@@ -278,7 +293,7 @@ def test_recording_is_transcribed_right_away(telegram, site, tmp_path, content, 
     telegram.files["file"] = path.read_bytes()
     run({"message": message(**content)})
     sent = telegram.named("sendMessage")
-    assert all("reply_markup" not in params for params in sent)
+    assert "מה להכין" not in str(sent)
     assert sent[-1]["text"] == FakeModel.text
     assert sent[-1]["reply_parameters"]["message_id"] == 10
     assert telegram.named("deleteMessage")
@@ -357,7 +372,7 @@ def test_long_recording_is_squeezed_under_the_limit(
 ):
     # At the normal bitrates, a minute takes about 480 KB or more.
     monkeypatch.setattr(bot, "MAX_UPLOAD_BYTES", limit)
-    size = bot.convert(long_audio, tmp_path, choice).stat().st_size
+    size = bot.convert(long_audio, tmp_path, choice, bot.Job()).stat().st_size
     assert limit * 0.7 < size <= limit
 
 
@@ -367,7 +382,7 @@ def test_hopelessly_long_recording_is_refused(
 ):
     monkeypatch.setattr(bot, "MAX_UPLOAD_BYTES", 100_000)
     with pytest.raises(bot.UserError):
-        bot.convert(long_audio, tmp_path, choice)
+        bot.convert(long_audio, tmp_path, choice, bot.Job())
 
 
 def test_double_tap_runs_once(telegram, source):
@@ -419,6 +434,245 @@ def test_long_transcript_is_sent_as_file(telegram, source):
     assert sent["upload"][1].decode() == model.text
 
 
+# Long jobs
+
+
+def tap_status(choice, message_id=11, **content):
+    """A tap on a button under one of the bot's own messages."""
+    update = tap(choice, None)
+    update["callback_query"]["message"].update(message_id=message_id, **content)
+    return update
+
+
+async def wait_for(condition):
+    for _ in range(200):
+        if condition():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("timed out")
+
+
+class SlowModel(FakeModel):
+    """Talks until it is stopped."""
+
+    def transcribe(self, samples, **kwargs):
+        def segments():
+            for _ in range(500):
+                time.sleep(0.01)
+                yield SimpleNamespace(text=" word", end=0.5)
+            raise AssertionError("was not cancelled")
+
+        return segments(), SimpleNamespace(language="he")
+
+
+def test_cancel_a_running_transcription(telegram, source):
+    async def during():
+        await wait_for(lambda: any("מתמלל… " in text for text in telegram.texts()))
+        assert bot.BUSY_FILE.exists()
+        await app.process_update(
+            Update.de_json({"update_id": 9, **tap_status(bot.CANCEL)}, app.bot)
+        )
+
+    app = None
+
+    def keep(built):
+        nonlocal app
+        app = built
+
+    run(tap(bot.TRANSCRIPT, source), model=SlowModel(), during=during, on_app=keep)
+    last = telegram.named("editMessageText")[-1]
+    assert last["text"] == "בוטל." and "reply_markup" not in last
+    assert "ביטול" in str(telegram.named("editMessageText")[0]["reply_markup"])
+    assert not telegram.named("sendMessage")
+    assert not bot.BUSY_FILE.exists()
+    assert not bot.job_lock.locked()
+
+
+def test_cancel_while_queued(telegram, source):
+    async def during():
+        await wait_for(lambda: any("בתור" in text for text in telegram.texts()))
+        await app.process_update(
+            Update.de_json({"update_id": 9, **tap_status(bot.CANCEL)}, app.bot)
+        )
+        await wait_for(lambda: telegram.texts()[-1] == "בוטל.")
+        assert bot.job_lock.locked()  # the job in front is not affected
+
+    app = None
+
+    def keep(built):
+        nonlocal app
+        app = built
+
+    asyncio.run(bot.job_lock.acquire())
+    run(tap(bot.TRANSCRIPT, source), during=during, on_app=keep)
+
+
+def test_cancel_after_a_restart(telegram):
+    run(tap_status(bot.CANCEL))
+    assert "צריך לשלוח שוב" in telegram.texts()[-1]
+
+
+def test_cancel_stops_ffmpeg(long_audio, tmp_path):
+    job = bot.Job()
+    job.cancel()
+    with pytest.raises(bot.UserError):
+        bot.convert(long_audio, tmp_path, bot.VOICE, job)
+
+
+def test_transcript_survives_a_lost_connection(monkeypatch, telegram, source):
+    async def no_wait(seconds):
+        await real_sleep(0)
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(bot.asyncio, "sleep", no_wait)
+    telegram.failures = {"sendMessage": 2}
+    run(tap(bot.TRANSCRIPT, source))
+    assert [p["text"] for p in telegram.named("sendMessage")] == [FakeModel.text]
+
+
+def test_progress_failure_does_not_stop_the_job(telegram, source):
+    telegram.failures = {"editMessageText": 1}
+    run(tap(bot.TRANSCRIPT, source))
+    assert telegram.named("sendMessage")[-1]["text"] == FakeModel.text
+
+
+def test_chunks_cover_everything_and_cut_in_silence(monkeypatch, tmp_path):
+    # 100 seconds of sound with a pause at 50-52, in chunks of at most a minute.
+    path = tmp_path / "audio.wav"
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-f", "lavfi"]
+        + [
+            "-i",
+            "aevalsrc=if(between(t\\,50\\,52)\\,0\\,sin(2000*t)):d=100",
+            str(path),
+        ],
+        check=True,
+    )
+    monkeypatch.setattr(bot, "CHUNK_SECONDS", 60)
+    lengths = [len(chunk) / bot.SAMPLE_RATE for chunk in bot.read_chunks(path)]
+    assert sum(lengths) == pytest.approx(100, abs=0.01)
+    assert len(lengths) == 2 and 50 < lengths[0] < 52
+
+
+def test_progress_text():
+    assert bot.progress_text(0.5, 600) == "מתמלל… 50%\nנשארו בערך 10 דקות"
+    assert bot.progress_text(0.5, 60) == "מתמלל… 50%"
+    assert bot.progress_text(0, 60) == "מתמלל… 0%"
+
+
+# Summaries
+
+
+@pytest.fixture
+def claude(monkeypatch):
+    """A local stand-in for the Claude API. The real SDK talks to it."""
+    state = SimpleNamespace(requests=[], status=200, stop_reason="end_turn")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["content-length"]))
+            state.requests.append((self.path, dict(self.headers), json.loads(body)))
+            if state.status != 200:
+                error = {"type": state.error, "message": "no"}
+                reply = json.dumps({"type": "error", "error": error}).encode()
+                self.send_response(state.status)
+                self.send_header("content-type", "application/json")
+            else:
+                reply = b"".join(
+                    b"event: %s\ndata: %s\n\n"
+                    % (event["type"].encode(), json.dumps(event).encode())
+                    for event in self.events()
+                )
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+            self.send_header("content-length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def events(self):
+            usage = {"input_tokens": 5, "output_tokens": 5}
+            start = {"id": "m", "type": "message", "role": "assistant", "content": []}
+            start |= {"model": "m", "stop_reason": None, "usage": usage}
+            yield {"type": "message_start", "message": start}
+            block = {"type": "text", "text": ""}
+            yield {"type": "content_block_start", "index": 0, "content_block": block}
+            delta = {"type": "text_delta", "text": "סיכום קצר"}
+            yield {"type": "content_block_delta", "index": 0, "delta": delta}
+            yield {"type": "content_block_stop", "index": 0}
+            delta = {"stop_reason": state.stop_reason, "stop_sequence": None}
+            yield {"type": "message_delta", "delta": delta, "usage": usage}
+            yield {"type": "message_stop"}
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    yield state
+    server.shutdown()
+
+
+@pytest.mark.parametrize("words, offered", [(1000, True), (10, False)])
+def test_summary_is_offered_for_long_transcripts(
+    telegram, source, claude, words, offered
+):
+    model = FakeModel()
+    model.text = " ".join(["אב"] * words)
+    run(tap(bot.TRANSCRIPT, source), model=model)
+    assert ("סיכום" in str(telegram.named("sendMessage")[-1])) == offered
+
+
+def test_summary_is_not_offered_without_a_key(telegram, source):
+    model = FakeModel()
+    model.text = " ".join(["אב"] * 1000)
+    run(tap(bot.TRANSCRIPT, source), model=model)
+    assert "reply_markup" not in telegram.named("sendMessage")[-1]
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-haiku-5-5"])
+def test_summary_of_a_message(monkeypatch, telegram, claude, model):
+    monkeypatch.setattr(bot, "SUMMARY_MODEL", model)
+    run(tap_status(bot.SUMMARY, text="תמלול ארוך"))
+    assert telegram.named("sendMessage")[-1]["text"] == "סיכום קצר"
+    ((_, headers, body),) = claude.requests
+    assert body["messages"] == [{"role": "user", "content": "תמלול ארוך"}]
+    assert body["model"] == model
+    # Haiku has no server-side fallback.
+    assert body.get("fallbacks") == (None if "haiku" in model else "default")
+
+
+def test_summary_of_a_file(telegram, claude):
+    telegram.files["file"] = "תמלול מקובץ".encode()
+    content = document("transcript.txt", "text/plain")
+    run(tap_status(bot.SUMMARY, text=None, **content))
+    assert claude.requests[0][2]["messages"][0]["content"] == "תמלול מקובץ"
+    assert telegram.named("sendMessage")[-1]["text"] == "סיכום קצר"
+
+
+@pytest.mark.parametrize(
+    "status, error, text",
+    [
+        (401, "authentication_error", "לא תקין"),
+        (404, "not_found_error", "לא קיים"),
+        (402, "billing_error", "היתרה"),
+        (400, "invalid_request_error", "החזיר שגיאה"),
+    ],
+)
+def test_summary_errors_are_explained(telegram, claude, status, error, text):
+    claude.status, claude.error = status, error
+    run(tap_status(bot.SUMMARY, text="תמלול"))
+    assert text in telegram.texts()[-1]
+
+
+def test_refused_summary_is_explained(telegram, claude):
+    claude.stop_reason = "refusal"
+    run(tap_status(bot.SUMMARY, text="תמלול"))
+    assert "לא הסכים" in telegram.texts()[-1]
+
+
 # Helpers
 
 
@@ -429,9 +683,11 @@ def test_parse_user_ids():
 
 def test_find_url():
     def find(text, **extra):
-        return bot.find_url(Update.de_json(
-            {"update_id": 1, "message": message(text=text, **extra)}, None
-        ).message)
+        return bot.find_url(
+            Update.de_json(
+                {"update_id": 1, "message": message(text=text, **extra)}, None
+            ).message
+        )
 
     url = "https://www.instagram.com/reel/Abc/?igsh=x"
     assert find(f"look ({url}).") == url
@@ -447,7 +703,7 @@ def test_cookies_file_is_left_alone(site, tmp_path, cookies):
         bot.COOKIES_FILE.chmod(0o444)
     workdir = tmp_path / "work"
     workdir.mkdir()
-    audio = bot.download_audio(f"{site.url}/reel.mp4", workdir)
+    audio = bot.download_audio(f"{site.url}/reel.mp4", workdir, bot.Job())
     assert (audio.path.suffix, audio.title) == (".mp3", "reel")
     if cookies is not None:
         assert bot.COOKIES_FILE.read_text() == cookies

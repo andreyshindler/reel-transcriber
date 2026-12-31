@@ -1,6 +1,9 @@
 services:
   reel-transcriber:
-    build: .
+    build:
+      context: .
+      args:
+        YT_DLP_WEEK: ${YT_DLP_WEEK:-}
     container_name: reel-transcriber
     restart: unless-stopped
     env_file: .env
