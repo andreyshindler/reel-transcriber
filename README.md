@@ -75,7 +75,15 @@ from cron:
 ```
 
 The checkout must be on `main`, and `.deploy/` is created by the first manual run.
-If a build fails, the running bot is left alone and the log says why.
+
+If a build fails, the running bot is left alone. If the new version does not connect to
+Telegram, the previous one comes back (also after changes to `docker-compose.yml`, which
+are not undone). Either way the first user in `ALLOWED_USER_IDS` gets one message on
+Telegram, and another when an update succeeds again. To see that messages arrive:
+
+```sh
+./scripts/auto-deploy.sh --test-alert
+```
 
 ## Reading the logs remotely
 

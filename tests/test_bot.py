@@ -683,6 +683,17 @@ def test_refused_summary_is_explained(telegram, claude):
     assert "לא הסכים" in telegram.texts()[-1]
 
 
+# Deployment
+
+
+def test_start_is_logged_the_way_auto_deploy_expects(telegram, caplog):
+    script = (Path(bot.__file__).parent / "scripts/auto-deploy.sh").read_text()
+    caplog.set_level("INFO")
+    run()
+    assert "Application started" in caplog.messages
+    assert "Application started" in script
+
+
 # Helpers
 
 
