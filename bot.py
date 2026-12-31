@@ -252,7 +252,8 @@ def download_audio(url: str, workdir: Path, job: Job) -> Audio:
     if info.get("entries"):  # the one item taken from a playlist or carousel
         info = info["entries"][0]
     title = COUNTERS_RE.sub("", info.get("title") or "")
-    return Audio(audio, title, info.get("uploader"))
+    author = info.get("uploader") or info.get("channel")
+    return Audio(audio, title, author or info.get("webpage_url_domain"))
 
 
 async def download_media(media: Media, workdir: Path) -> Audio:
@@ -508,7 +509,8 @@ async def send_audio(message: Message, choice: str, audio: Audio) -> None:
     await message.reply_audio(
         audio.path,
         title=title[:100],
-        performer=audio.author,
+        # Without a performer, Telegram shows "Unknown Artist".
+        performer=audio.author or "Telegram",
         filename=f"{title[:60]}.m4a",
         duration=duration,
         **timeouts,

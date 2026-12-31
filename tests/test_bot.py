@@ -343,6 +343,8 @@ def test_track(telegram, source, tmp_path):
     filename, data, mime_type = sent["upload"]
     linked = "text" in source
     assert sent["title"] == ("reel" if linked else "הקלטה")
+    # The site's address, because this one does not say who made the video.
+    assert sent["performer"].startswith("127.0.0.1:" if linked else "Telegram")
     assert filename == f"{sent['title']}.m4a"
     assert int(sent["duration"]) == 1
     path = tmp_path / "sent.m4a"
