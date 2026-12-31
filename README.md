@@ -39,6 +39,18 @@ If Instagram refuses a download, give the bot a login:
 
 Cookies are a login: never commit or share them. Git ignores `cookies.txt`.
 
+## Automatic updates
+
+`scripts/auto-deploy.sh` rebuilds and restarts the bot when `main` changes. Run it
+from cron:
+
+```sh
+(crontab -l; echo '*/5 * * * * $HOME/projects/reel-transcriber/scripts/auto-deploy.sh >> $HOME/projects/reel-transcriber/.deploy/deploy.log 2>&1') | crontab -
+```
+
+The checkout must be on `main`, and `.deploy/` is created by the first manual run.
+If a build fails, the running bot is left alone and the log says why.
+
 ## Maintenance
 
 - **Downloads stop working:** sites change often. Get the newest yt-dlp with
