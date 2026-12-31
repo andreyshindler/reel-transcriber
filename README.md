@@ -57,8 +57,8 @@ with your own Claude subscription, so there is no separate payment, but summarie
 towards the limits of your plan. Only when you tap the button, that transcript is sent
 to Anthropic.
 
-1. Run `claude setup-token` on a computer with Claude Code, and approve in the browser.
-   The token is valid for a year.
+1. Run `docker exec -it reel-transcriber claude setup-token`, open the link it shows,
+   and paste the code back. The token is valid for a year.
 2. Put it in `.env` as `CLAUDE_CODE_OAUTH_TOKEN`, then run `docker compose up -d`.
 
 The token gives access to your subscription: never commit or share it. Keep the bot

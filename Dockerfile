@@ -10,6 +10,10 @@ ENV HF_HOME=/models \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+# Claude Code comes with claude-agent-sdk. This makes "claude setup-token" easy to run.
+RUN ln -s "$(python -c 'import claude_agent_sdk as c; print(c.__path__[0])')/_bundled/claude" \
+        /usr/local/bin/claude \
+    && claude --version
 
 # Sites change often, so auto-deploy.sh changes this every week to get the newest
 # yt-dlp. Docker would otherwise reuse the old layer forever.

@@ -438,8 +438,7 @@ async def summarize(transcript: str) -> str:
             raise UserError("Claude לא הסכים לסכם את התמלול הזה.")
         if result.api_error_status in (401, 403):
             raise UserError(
-                "החיבור למנוי של Claude לא תקין. צריך להריץ claude setup-token "
-                "בשרת ולעדכן את .env."
+                "החיבור למנוי של Claude לא תקין. צריך טוקן חדש (הסבר ב-README)."
             )
         if result.api_error_status == 404:
             raise UserError("המודל שב-SUMMARY_MODEL לא זמין במנוי. צריך לתקן ב-.env.")
