@@ -56,6 +56,15 @@ from cron:
 The checkout must be on `main`, and `.deploy/` is created by the first manual run.
 If a build fails, the running bot is left alone and the log says why.
 
+## Reading the logs remotely
+
+`sudo ./scripts/setup-log-access.sh` publishes the last 500 log lines and the deploy
+log at `/reel-transcriber/logs`, behind a password. It needs nginx with HTTPS on the
+same server, and prints the one line to add to its configuration. The page is
+read-only and refreshes every minute. The logs include the links people send.
+
+To remove the access, delete that line and reload nginx.
+
 ## Maintenance
 
 - **Downloads stop working:** sites change often. Get the newest yt-dlp with
