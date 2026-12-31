@@ -256,6 +256,7 @@ def test_voice(telegram, source, tmp_path):
     run(tap(bot.VOICE, source))
     (sent,) = telegram.named("sendVoice")
     assert is_opus_voice(sent["upload"][1], tmp_path)
+    assert int(sent["duration"]) == 1
     assert not telegram.named("sendMessage")
     assert telegram.named("deleteMessage")
 
@@ -390,10 +391,22 @@ def test_cookies_file_is_left_alone(site, tmp_path, cookies):
         bot.COOKIES_FILE.chmod(0o444)
     workdir = tmp_path / "work"
     workdir.mkdir()
-    audio, title = bot.download_audio(f"{site.url}/reel.mp4", workdir)
-    assert (audio.suffix, title) == (".mp3", "reel")
+    audio = bot.download_audio(f"{site.url}/reel.mp4", workdir)
+    assert (audio.path.suffix, audio.title) == (".mp3", "reel")
     if cookies is not None:
         assert bot.COOKIES_FILE.read_text() == cookies
+
+
+@pytest.mark.parametrize(
+    "title, clean",
+    [
+        ("22K views · 464 reactions | Макс теряем контроль", "Макс теряем контроль"),
+        ("1.2M views · 3 comments | שלום | עולם", "שלום | עולם"),
+        ("5 views of Rome", "5 views of Rome"),
+    ],
+)
+def test_title_loses_its_counters(title, clean):
+    assert bot.COUNTERS_RE.sub("", title) == clean
 
 
 def test_login_error_mentions_cookies():

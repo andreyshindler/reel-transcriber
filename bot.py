@@ -45,6 +45,10 @@ DEFAULT_MODEL = "ivrit-ai/whisper-large-v3-turbo-ct2"
 MAX_MESSAGE_CHARS = 3500
 COOKIES_FILE = Path(os.getenv("COOKIES_FILE", "/app/cookies.txt"))
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+# Facebook titles start with counters: "22K views · 464 reactions | Real title"
+COUNTERS_RE = re.compile(
+    r"^(?:[\d.,]+[KMB]?\s+(?:views?|reactions?|comments?|shares?)\s*[·|]\s*)+", re.I
+)
 LOGIN_HINTS = ("login", "log in", "sign in", "cookies", "rate-limit", "empty media")
 
 TRANSCRIPT = "transcript"
@@ -68,6 +72,12 @@ job_lock = asyncio.Lock()
 
 class UserError(Exception):
     """A failure whose text is shown to the user as is."""
+
+
+class Audio(NamedTuple):
+    path: Path
+    title: str | None = None
+    author: str | None = None
 
 
 class AudioFormat(NamedTuple):
@@ -123,8 +133,7 @@ def is_too_big(video: Video | VideoNote | Document) -> bool:
     return (video.file_size or 0) > FileSizeLimit.FILESIZE_DOWNLOAD
 
 
-def download_audio(url: str, workdir: Path) -> tuple[Path, str | None]:
-    """Return the audio file and the video's title."""
+def download_audio(url: str, workdir: Path) -> Audio:
     options = {
         "format": "bestaudio/best",
         "outtmpl": str(workdir / "audio.%(ext)s"),
@@ -151,12 +160,14 @@ def download_audio(url: str, workdir: Path) -> tuple[Path, str | None]:
         raise yt_dlp.utils.DownloadError("No video or audio found at this link")
     if info.get("entries"):  # the one item taken from a playlist or carousel
         info = info["entries"][0]
-    return audio, info.get("title")
+    title = COUNTERS_RE.sub("", info.get("title") or "")
+    return Audio(audio, title, info.get("uploader"))
 
 
-async def download_video(video: Video | VideoNote | Document, workdir: Path) -> Path:
+async def download_video(video: Video | VideoNote | Document, workdir: Path) -> Audio:
     file = await video.get_file(read_timeout=60)
-    return await file.download_to_drive(workdir / "video", read_timeout=60)
+    path = await file.download_to_drive(workdir / "video", read_timeout=60)
+    return Audio(path, Path(getattr(video, "file_name", None) or "").stem)
 
 
 def check_has_audio(path: Path) -> None:
@@ -245,20 +256,20 @@ async def send_transcript(message: Message, text: str) -> None:
         )
 
 
-async def send_audio(
-    message: Message, choice: str, audio: Path, title: str | None
-) -> None:
+async def send_audio(message: Message, choice: str, audio: Audio) -> None:
+    # Without a duration, Telegram can show a long recording as 0:00.
+    duration = round(get_duration(audio.path) or 0) or None
     timeouts = {"write_timeout": 120, "read_timeout": 60}
     if choice == VOICE:
-        await message.reply_voice(audio, **timeouts)
+        await message.reply_voice(audio.path, duration=duration, **timeouts)
         return
-    title = title or "הקלטה"
+    title = audio.title or "הקלטה"
     await message.reply_audio(
-        audio,
+        audio.path,
         title=title[:100],
+        performer=audio.author,
         filename=f"{title[:60]}.m4a",
-        # The seek bar needs the duration.
-        duration=round(get_duration(audio) or 0) or None,
+        duration=duration,
         **timeouts,
     )
 
@@ -341,19 +352,20 @@ async def run_job(status: Message, choice: str, model: WhisperModel) -> None:
                 await status.edit_text("מוריד…")
                 if video:
                     audio = await download_video(video, workdir)
-                    title = Path(getattr(video, "file_name", None) or "").stem
-                    await asyncio.to_thread(check_has_audio, audio)
+                    await asyncio.to_thread(check_has_audio, audio.path)
                 else:
-                    audio, title = await asyncio.to_thread(download_audio, url, workdir)
+                    audio = await asyncio.to_thread(download_audio, url, workdir)
 
                 if choice == TRANSCRIPT:
                     await status.edit_text("מתמלל…")
-                    text = await asyncio.to_thread(transcribe, model, audio)
+                    text = await asyncio.to_thread(transcribe, model, audio.path)
                     await send_transcript(source, text)
                 else:
                     await status.edit_text("מכין את ההקלטה…")
-                    output = await asyncio.to_thread(convert, audio, workdir, choice)
-                    await send_audio(source, choice, output, title)
+                    output = await asyncio.to_thread(
+                        convert, audio.path, workdir, choice
+                    )
+                    await send_audio(source, choice, audio._replace(path=output))
         await status.delete()
     except UserError as error:
         await status.edit_text(str(error))
