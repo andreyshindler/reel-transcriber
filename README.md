@@ -1,9 +1,13 @@
 # reel-transcriber
 
-A Telegram bot. Send it a link to an Instagram Reel (or YouTube, TikTok, or any
-site yt-dlp supports) and it replies with the transcript. Transcription runs
-locally on the CPU with faster-whisper. Transcripts over 3,500 characters arrive
-as `transcript.txt`.
+A Telegram bot. Send it a video, or a link to an Instagram Reel (or YouTube,
+TikTok, or any site yt-dlp supports), and pick what you get back:
+
+- **📝 תמלול**: the transcript. Transcription runs locally on the CPU with
+  faster-whisper. Over 3,500 characters it arrives as `transcript.txt`.
+- **🎙 הודעה קולית**: the sound of the video as a voice message.
+
+Telegram lets bots download files of up to 20 MB. For a bigger video, send a link.
 
 ## Setup
 

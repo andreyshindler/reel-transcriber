@@ -1,77 +1,314 @@
+"""Runs the real bot application against a fake Telegram server.
+
+Downloads, ffmpeg and message handling are real. Only Telegram and the speech
+model are replaced.
+"""
+
 import asyncio
 import functools
 import http.server
+import json
 import subprocess
 import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 import yt_dlp
-from telegram import MessageEntity
+from telegram import Update
+from telegram.ext import Application
+from telegram.request import BaseRequest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import bot
 
-
-def make_message(text="", entities=(), chat_type="private"):
-    status = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
-    return SimpleNamespace(
-        text=text,
-        caption=None,
-        entities=entities,
-        caption_entities=(),
-        chat=SimpleNamespace(type=chat_type),
-        reply_text=AsyncMock(return_value=status),
-        reply_document=AsyncMock(),
-        status=status,
-    )
+ME = {"id": 99, "is_bot": True, "first_name": "Bot", "username": "test_bot"}
+OWNER, STRANGER = 1, 2
 
 
-def make_update(message, user_id=1):
-    return SimpleNamespace(
-        message=message,
-        effective_user=SimpleNamespace(id=user_id),
-        effective_chat=message.chat,
-    )
+class FakeTelegram(BaseRequest):
+    """Records API calls and serves files as Telegram would."""
+
+    def __init__(self):
+        self.calls = []
+        self.files = {}
+
+    read_timeout = 5
+
+    async def initialize(self):
+        pass
+
+    async def shutdown(self):
+        pass
+
+    async def do_request(self, url, method, request_data=None, **timeouts):
+        if "/file/bot" in url:
+            return 200, self.files[url.rsplit("/", 1)[1]]
+        name = url.rsplit("/", 1)[1]
+        params = dict(request_data.parameters) if request_data else {}
+        if request_data and request_data.multipart_data:
+            params["upload"] = next(iter(request_data.multipart_data.values()))
+        self.calls.append((name, params))
+        if name == "getMe":
+            result = ME
+        elif name == "getFile":
+            file_id = params["file_id"]
+            result = {"file_id": file_id, "file_unique_id": "u", "file_path": file_id}
+        elif name in ("answerCallbackQuery", "deleteMessage"):
+            result = True
+        else:
+            result = {"message_id": 500, "date": 0, "chat": {"id": 1, "type": "private"}}
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    def named(self, name):
+        return [params for call, params in self.calls if call == name]
+
+    def texts(self):
+        return [p["text"] for _, p in self.calls if "text" in p]
 
 
 class FakeModel:
+    text = "שלום world"
+
     def transcribe(self, path, **kwargs):
-        assert Path(path).stat().st_size
-        segments = (SimpleNamespace(text=t) for t in (" שלום", " world"))
+        from faster_whisper.audio import decode_audio
+
+        assert len(decode_audio(path)) >= 16000
+        segments = (SimpleNamespace(text=f" {word}") for word in self.text.split())
         return segments, SimpleNamespace(duration=1, language="he")
-
-
-CONTEXT = SimpleNamespace(bot_data={"model": FakeModel()})
 
 
 @pytest.fixture(autouse=True)
 def settings(monkeypatch, tmp_path):
-    monkeypatch.setattr(bot, "ALLOWED_USER_IDS", frozenset({1}))
+    monkeypatch.setattr(bot, "ALLOWED_USER_IDS", frozenset({OWNER}))
     monkeypatch.setattr(bot, "COOKIES_FILE", tmp_path / "cookies.txt")
     monkeypatch.setattr(bot, "job_lock", asyncio.Lock())
 
 
-@pytest.fixture(scope="session")
-def video_url(tmp_path_factory):
-    """A real video with sound, served over local HTTP."""
-    root = tmp_path_factory.mktemp("site")
-    subprocess.run(
-        ["ffmpeg", "-loglevel", "error"]
-        + ["-f", "lavfi", "-i", "testsrc=duration=1:size=64x64"]
-        + ["-f", "lavfi", "-i", "sine=duration=1", str(root / "reel.mp4")],
-        check=True,
+@pytest.fixture
+def telegram(monkeypatch):
+    fake = FakeTelegram()
+    builder = Application.builder
+    monkeypatch.setattr(
+        bot.Application,
+        "builder",
+        lambda: builder().request(fake).get_updates_request(FakeTelegram()),
     )
+    return fake
+
+
+@pytest.fixture(scope="session")
+def site(tmp_path_factory):
+    """Videos with and without sound, on disk and served over local HTTP."""
+    root = tmp_path_factory.mktemp("site")
+    picture = ["-f", "lavfi", "-i", "testsrc=duration=1:size=64x64"]
+    sound = ["-f", "lavfi", "-i", "sine=duration=1"]
+    for name, inputs in {"reel": picture + sound, "silent": picture}.items():
+        subprocess.run(
+            ["ffmpeg", "-loglevel", "error", *inputs, str(root / f"{name}.mp4")],
+            check=True,
+        )
     handler = functools.partial(
         http.server.SimpleHTTPRequestHandler, directory=str(root)
     )
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_port}/reel.mp4"
+    yield SimpleNamespace(root=root, url=f"http://127.0.0.1:{server.server_port}")
     server.shutdown()
+
+
+def message(chat_type="private", user=OWNER, **content):
+    return {
+        "message_id": 10,
+        "date": 0,
+        "chat": {"id": 1, "type": chat_type},
+        "from": {"id": user, "is_bot": False, "first_name": "User"},
+        **content,
+    }
+
+
+def video(name="reel.mp4", size=1000):
+    return {
+        "file_id": name,
+        "file_unique_id": "u",
+        "width": 64,
+        "height": 64,
+        "duration": 1,
+        "file_size": size,
+    }
+
+
+def tap(choice, source, user=OWNER):
+    """The update Telegram sends when a button under the bot's reply is tapped."""
+    prompt = {
+        "message_id": 11,
+        "date": 1,
+        "chat": source["chat"] if source else {"id": 1, "type": "private"},
+        "from": ME,
+        "text": "?",
+    }
+    if source:
+        prompt["reply_to_message"] = source
+    return {
+        "callback_query": {
+            "id": "1",
+            "chat_instance": "1",
+            "from": {"id": user, "is_bot": False, "first_name": "User"},
+            "data": choice,
+            "message": prompt,
+        }
+    }
+
+
+def run(*updates, model=None, during=None):
+    async def go():
+        app = bot.build_app("1:test", model or FakeModel())
+        async with app:
+            await app.start()
+            for number, update in enumerate(updates):
+                await app.process_update(
+                    Update.de_json({"update_id": number, **update}, app.bot)
+                )
+            if during:
+                await during()
+            await app.stop()  # waits for running jobs
+
+    asyncio.run(go())
+
+
+def is_opus_voice(data, tmp_path):
+    path = tmp_path / "sent.ogg"
+    path.write_bytes(data)
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries"]
+        + ["format=format_name:stream=codec_name,codec_type", "-of", "json", str(path)],
+        capture_output=True,
+        check=True,
+    )
+    info = json.loads(probe.stdout)
+    return info["format"]["format_name"] == "ogg" and info["streams"] == [
+        {"codec_name": "opus", "codec_type": "audio"}
+    ]
+
+
+# Asking what to make
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"text": "https://www.instagram.com/reel/Abc/"},
+        {"video": video()},
+        {"document": {"file_id": "a", "file_unique_id": "u", "mime_type": "video/mp4"}},
+        {"video_note": {**video(), "length": 64}},
+        {"video": video(size=50_000_000), "caption": "https://example.com/v"},
+    ],
+    ids=["link", "video", "video file", "round video", "big video with link"],
+)
+def test_offers_both_choices(telegram, content):
+    run({"message": message(**content)})
+    (sent,) = telegram.named("sendMessage")
+    buttons = sent["reply_markup"]["inline_keyboard"][0]
+    assert [b["callback_data"] for b in buttons] == [bot.TRANSCRIPT, bot.VOICE]
+    assert sent["reply_parameters"]["message_id"] == 10
+
+
+def test_big_video_is_refused(telegram):
+    run({"message": message(video=video(size=50_000_000))})
+    (sent,) = telegram.named("sendMessage")
+    assert "20MB" in sent["text"] and "reply_markup" not in sent
+
+
+def test_stranger_is_refused(telegram, site):
+    source = message(user=STRANGER, video=video())
+    run({"message": source}, tap(bot.VOICE, source, user=STRANGER))
+    (sent,) = telegram.named("sendMessage")
+    assert str(STRANGER) in sent["text"] and "reply_markup" not in sent
+    assert not telegram.named("getFile")
+
+
+def test_group_chatter_is_ignored(telegram):
+    run({"message": message(chat_type="supergroup", text="hello")})
+    assert not telegram.texts()
+
+
+# Doing the job
+
+
+@pytest.fixture(params=["link", "video"])
+def source(request, telegram, site):
+    telegram.files["reel.mp4"] = (site.root / "reel.mp4").read_bytes()
+    if request.param == "link":
+        return message(text=f"{site.url}/reel.mp4")
+    return message(video=video())
+
+
+def test_transcript(telegram, source):
+    run(tap(bot.TRANSCRIPT, source))
+    assert telegram.named("sendMessage")[-1]["text"] == FakeModel.text
+    assert not telegram.named("sendVoice")
+    assert telegram.named("deleteMessage")
+
+
+def test_voice(telegram, source, tmp_path):
+    run(tap(bot.VOICE, source))
+    (sent,) = telegram.named("sendVoice")
+    assert is_opus_voice(sent["upload"][1], tmp_path)
+    assert not telegram.named("sendMessage")
+    assert telegram.named("deleteMessage")
+
+
+def test_double_tap_runs_once(telegram, source):
+    run(tap(bot.VOICE, source), tap(bot.VOICE, source))
+    assert len(telegram.named("sendVoice")) == 1
+
+
+@pytest.mark.parametrize("choice", [bot.TRANSCRIPT, bot.VOICE])
+def test_silent_video(telegram, site, choice):
+    telegram.files["silent.mp4"] = (site.root / "silent.mp4").read_bytes()
+    run(tap(choice, message(video=video("silent.mp4"))))
+    assert "אין פסקול" in telegram.texts()[-1]
+
+
+def test_failed_download_is_reported(telegram, site):
+    run(tap(bot.VOICE, message(text=f"{site.url}/missing.mp4")))
+    assert "לא הצלחתי להוריד" in telegram.texts()[-1]
+
+
+def test_deleted_original_is_reported(telegram):
+    run(tap(bot.VOICE, None))
+    assert "לשלוח את הסרטון שוב" in telegram.texts()[-1]
+
+
+def test_voice_does_not_wait_for_a_transcription(telegram, source):
+    async def during():
+        for _ in range(100):
+            if telegram.named("sendVoice"):
+                break
+            await asyncio.sleep(0.1)
+        assert telegram.named("sendVoice")
+        assert any("בתור" in text for text in telegram.texts())
+        assert not telegram.named("sendMessage")
+        bot.job_lock.release()
+
+    asyncio.run(bot.job_lock.acquire())
+    other = {**tap(bot.VOICE, source)}
+    other["callback_query"]["message"]["message_id"] = 12
+    run(tap(bot.TRANSCRIPT, source), other, during=during)
+    assert telegram.named("sendMessage")[-1]["text"] == FakeModel.text
+
+
+def test_long_transcript_is_sent_as_file(telegram, source):
+    model = FakeModel()
+    model.text = " ".join(["מילה"] * 1000)
+    run(tap(bot.TRANSCRIPT, source), model=model)
+    (sent,) = telegram.named("sendDocument")
+    assert sent["upload"][0] == "transcript.txt"
+    assert sent["upload"][1].decode() == model.text
+
+
+# Helpers
 
 
 def test_parse_user_ids():
@@ -80,85 +317,30 @@ def test_parse_user_ids():
 
 
 def test_find_url():
+    def find(text, **extra):
+        return bot.find_url(Update.de_json(
+            {"update_id": 1, "message": message(text=text, **extra)}, None
+        ).message)
+
     url = "https://www.instagram.com/reel/Abc/?igsh=x"
-    assert bot.find_url(make_message(f"look ({url}).")) == url
-    assert bot.find_url(make_message("no link")) is None
-    hidden = MessageEntity(MessageEntity.TEXT_LINK, 0, 4, url=url)
-    assert bot.find_url(make_message("here", [hidden])) == url
+    assert find(f"look ({url}).") == url
+    assert find("no link") is None
+    hidden = {"type": "text_link", "offset": 0, "length": 4, "url": url}
+    assert find("here", entities=[hidden]) == url
 
 
 @pytest.mark.parametrize("cookies", [None, "", "# Netscape HTTP Cookie File\n"])
-def test_download_audio(video_url, tmp_path, cookies):
+def test_cookies_file_is_left_alone(site, tmp_path, cookies):
     if cookies is not None:
         bot.COOKIES_FILE.write_text(cookies)
         bot.COOKIES_FILE.chmod(0o444)
     workdir = tmp_path / "work"
     workdir.mkdir()
-    audio = bot.download_audio(video_url, workdir)
-    assert audio.suffix == ".mp3"
+    assert bot.download_audio(f"{site.url}/reel.mp4", workdir).suffix == ".mp3"
     if cookies is not None:
         assert bot.COOKIES_FILE.read_text() == cookies
-
-
-def test_audio_decodes_with_installed_pyav(video_url, tmp_path):
-    from faster_whisper.audio import decode_audio
-
-    samples = decode_audio(str(bot.download_audio(video_url, tmp_path)))
-    assert len(samples) >= 16000
-
-
-def test_link_gets_transcript(video_url):
-    message = make_message(video_url)
-    asyncio.run(bot.on_message(make_update(message), CONTEXT))
-    message.reply_text.assert_awaited_with("שלום world")
-    message.status.delete.assert_awaited_once()
-
-
-def test_failed_download_is_reported(video_url):
-    message = make_message(video_url + ".missing")
-    asyncio.run(bot.on_message(make_update(message), CONTEXT))
-    assert "Couldn't download" in message.status.edit_text.await_args.args[0]
-    assert not bot.job_lock.locked()
 
 
 def test_login_error_mentions_cookies():
     error = yt_dlp.utils.DownloadError("ERROR: [Instagram] login required")
     assert "cookies.txt" in bot.download_error_text(error)
-
-
-def test_stranger_is_refused(video_url):
-    message = make_message(video_url)
-    asyncio.run(bot.on_message(make_update(message, user_id=2), CONTEXT))
-    message.reply_text.assert_awaited_once()
-    assert "private" in message.reply_text.await_args.args[0]
-
-
-def test_group_chatter_is_ignored():
-    message = make_message("hello", chat_type="supergroup")
-    asyncio.run(bot.on_message(make_update(message), CONTEXT))
-    message.reply_text.assert_not_awaited()
-
-
-def test_second_link_is_queued(video_url):
-    async def run():
-        message = make_message(video_url)
-        await bot.job_lock.acquire()
-        job = asyncio.create_task(bot.on_message(make_update(message), CONTEXT))
-        await asyncio.sleep(0.05)
-        assert "Queued" in message.reply_text.await_args.args[0]
-        message.status.edit_text.assert_not_awaited()
-        bot.job_lock.release()
-        await job
-        message.reply_text.assert_awaited_with("שלום world")
-
-    asyncio.run(run())
-
-
-def test_long_transcript_is_sent_as_file():
-    message = make_message()
-    text = "א" * (bot.MAX_MESSAGE_CHARS + 1)
-    asyncio.run(bot.send_transcript(message, text))
-    message.reply_text.assert_not_awaited()
-    call = message.reply_document.await_args
-    assert call.args[0].read().decode() == text
-    assert call.kwargs["filename"] == "transcript.txt"
