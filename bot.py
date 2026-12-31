@@ -14,9 +14,14 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
-import anthropic
 import numpy as np
 import yt_dlp
+from claude_agent_sdk import (
+    ClaudeAgentOptions,
+    ClaudeSDKError,
+    ResultMessage,
+)
+from claude_agent_sdk import query as ask_claude
 from faster_whisper import WhisperModel
 from telegram import Audio as TelegramAudio
 from telegram import (
@@ -88,7 +93,6 @@ SUMMARY_BUTTON = InlineKeyboardMarkup.from_button(
     InlineKeyboardButton("✨ סיכום", callback_data=SUMMARY)
 )
 SUMMARY_MIN_CHARS = 1000
-SUMMARY_MODEL = os.getenv("SUMMARY_MODEL") or "claude-opus-5-6"
 SUMMARY_PROMPT = """\
 You summarize transcripts of videos and voice recordings for a Telegram bot. The user \
 message is a transcript made by speech recognition, so it can contain misheard words. \
@@ -402,52 +406,50 @@ def transcribe(model: WhisperModel, audio: Path, job: Job) -> str:
 
 
 async def summarize(transcript: str) -> str:
-    options = {}
-    if "haiku" not in SUMMARY_MODEL:
-        # If a safety filter wrongly declines a transcript, another model takes over.
-        options = {
-            "betas": ["server-side-fallback-2026-07-01"],
-            "fallbacks": "default",
-        }
-    try:
-        async with (
-            anthropic.AsyncAnthropic() as client,
-            client.beta.messages.stream(
-                model=SUMMARY_MODEL,
-                max_tokens=16_000,
-                output_config={"effort": "medium"},
-                system=SUMMARY_PROMPT,
-                messages=[{"role": "user", "content": transcript}],
-                **options,
-            ) as stream,
-        ):
-            response = await stream.get_final_message()
-    except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as error:
-        log.warning("Summary refused: %s", error)
-        raise UserError("מפתח ה-API של Claude לא תקין. צריך לבדוק אותו ב-.env.")
-    except anthropic.NotFoundError as error:
-        log.warning("Summary failed: %s", error)
-        raise UserError(f"המודל {SUMMARY_MODEL} לא קיים. צריך לתקן ב-.env.")
-    except anthropic.RateLimitError as error:
-        log.warning("Summary failed: %s", error)
-        raise UserError("יש כרגע יותר מדי בקשות ל-Claude. כדאי לנסות שוב מאוחר יותר.")
-    except anthropic.APIStatusError as error:
-        log.warning("Summary failed: %s", error)
-        if error.type == "billing_error" or "credit balance" in str(error):
-            raise UserError("נגמרה היתרה בחשבון ה-API של Claude.")
-        raise UserError("השירות של Claude החזיר שגיאה. כדאי לנסות שוב מאוחר יותר.")
-    except anthropic.APIConnectionError as error:
-        log.warning("Summary failed: %s", error)
-        raise UserError("אין חיבור ל-Claude. כדאי לנסות שוב מאוחר יותר.")
+    """Summarize with Claude Code, which uses the owner's Claude subscription."""
+    result = None
+    with tempfile.TemporaryDirectory() as empty_folder:
+        options = ClaudeAgentOptions(
+            model=os.getenv("SUMMARY_MODEL") or None,
+            effort="medium",
+            system_prompt=SUMMARY_PROMPT,
+            # Text in, text out: a transcript must not be able to run or read anything.
+            tools=[],
+            strict_mcp_config=True,
+            setting_sources=[],
+            verbatim_prompts=True,
+            max_turns=1,
+            cwd=empty_folder,
+            env={"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"},
+            extra_args={"no-session-persistence": None},
+        )
+        try:
+            async for message in ask_claude(prompt=transcript, options=options):
+                if isinstance(message, ResultMessage):
+                    result = message
+        except ClaudeSDKError:
+            # A failed request arrives as a result first, and then as an exception.
+            if not result:
+                raise
 
-    log.info(
-        "Summary by %s: %d tokens in, %d out",
-        *(response.model, response.usage.input_tokens, response.usage.output_tokens),
-    )
-    text = "".join(b.text for b in response.content if b.type == "text").strip()
-    if response.stop_reason == "refusal" or not text:
-        raise UserError("Claude לא הסכים לסכם את התמלול הזה.")
-    return text
+    if result.is_error:
+        log.warning("Summary failed: %s", result.result or result.errors)
+        if result.stop_reason == "refusal":
+            raise UserError("Claude לא הסכים לסכם את התמלול הזה.")
+        if result.api_error_status in (401, 403):
+            raise UserError(
+                "החיבור למנוי של Claude לא תקין. צריך להריץ claude setup-token "
+                "בשרת ולעדכן את .env."
+            )
+        if result.api_error_status == 404:
+            raise UserError("המודל שב-SUMMARY_MODEL לא זמין במנוי. צריך לתקן ב-.env.")
+        if result.api_error_status == 429:
+            # Says when the limit of the subscription resets.
+            raise UserError(f"Claude לא זמין כרגע בגלל מגבלת שימוש.\n\n{result.result}")
+        raise UserError("Claude החזיר שגיאה. כדאי לנסות שוב מאוחר יותר.")
+
+    log.info("Summary by %s", ", ".join(result.model_usage or {}))
+    return result.result
 
 
 def download_error_text(error: Exception) -> str:
@@ -485,7 +487,9 @@ async def send_text(
 
 
 async def send_transcript(message: Message, text: str) -> None:
-    can_summarize = os.getenv("ANTHROPIC_API_KEY") and len(text) >= SUMMARY_MIN_CHARS
+    can_summarize = (
+        os.getenv("CLAUDE_CODE_OAUTH_TOKEN") and len(text) >= SUMMARY_MIN_CHARS
+    )
     await send_text(
         message,
         text or "לא נמצא דיבור בהקלטה.",
@@ -607,8 +611,10 @@ async def on_summary(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     try:
         status = await source.reply_text("מסכם…", do_quote=True)
         try:
-            if not os.getenv("ANTHROPIC_API_KEY"):
-                raise UserError("הסיכומים לא מוגדרים: חסר ANTHROPIC_API_KEY ב-.env.")
+            if not os.getenv("CLAUDE_CODE_OAUTH_TOKEN"):
+                raise UserError(
+                    "הסיכומים לא מוגדרים: חסר CLAUDE_CODE_OAUTH_TOKEN ב-.env."
+                )
             transcript = source.text
             if not transcript:
                 file = await source.document.get_file(read_timeout=60)

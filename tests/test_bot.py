@@ -8,6 +8,7 @@ import asyncio
 import functools
 import http.server
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -96,7 +97,11 @@ def settings(monkeypatch, tmp_path):
     monkeypatch.setattr(bot, "job_lock", asyncio.Lock())
     monkeypatch.setattr(bot, "PROGRESS_INTERVAL", 0.02)
     monkeypatch.setattr(bot, "BUSY_FILE", tmp_path / "busy")
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    # Tests must never reach a real Claude account.
+    for name in list(os.environ):
+        if name.startswith(("ANTHROPIC_", "CLAUDE")):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
 
 
 @pytest.fixture
@@ -565,7 +570,7 @@ def test_progress_text():
 
 @pytest.fixture
 def claude(monkeypatch):
-    """A local stand-in for the Claude API. The real SDK talks to it."""
+    """A local stand-in for the Claude API. The real Claude Code talks to it."""
     state = SimpleNamespace(requests=[], status=200, stop_reason="end_turn")
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -577,6 +582,7 @@ def claude(monkeypatch):
                 reply = json.dumps({"type": "error", "error": error}).encode()
                 self.send_response(state.status)
                 self.send_header("content-type", "application/json")
+                self.send_header("x-should-retry", "false")
             else:
                 reply = b"".join(
                     b"event: %s\ndata: %s\n\n"
@@ -609,7 +615,7 @@ def claude(monkeypatch):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "test-token")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     yield state
     server.shutdown()
@@ -625,30 +631,34 @@ def test_summary_is_offered_for_long_transcripts(
     assert ("סיכום" in str(telegram.named("sendMessage")[-1])) == offered
 
 
-def test_summary_is_not_offered_without_a_key(telegram, source):
+def test_summary_is_not_offered_without_a_token(telegram, source):
     model = FakeModel()
     model.text = " ".join(["אב"] * 1000)
     run(tap(bot.TRANSCRIPT, source), model=model)
     assert "reply_markup" not in telegram.named("sendMessage")[-1]
 
 
-@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-haiku-5-5"])
-def test_summary_of_a_message(monkeypatch, telegram, claude, model):
-    monkeypatch.setattr(bot, "SUMMARY_MODEL", model)
-    run(tap_status(bot.SUMMARY, text="תמלול ארוך"))
+@pytest.mark.parametrize("model", [None, "claude-haiku-5-5"])
+def test_summary_of_a_message(monkeypatch, telegram, claude, tmp_path, model):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("SECRET")
+    transcript = f"תמלול @{secret} ארוך"
+    monkeypatch.setenv("SUMMARY_MODEL", model or "")
+    run(tap_status(bot.SUMMARY, text=transcript))
     assert telegram.named("sendMessage")[-1]["text"] == "סיכום קצר"
     ((_, headers, body),) = claude.requests
-    assert body["messages"] == [{"role": "user", "content": "תמלול ארוך"}]
-    assert body["model"] == model
-    # Haiku has no server-side fallback.
-    assert body.get("fallbacks") == (None if "haiku" in model else "default")
+    assert headers["Authorization"] == "Bearer test-token"
+    assert transcript in json.dumps(body["messages"], ensure_ascii=False)
+    assert "SECRET" not in str(body)
+    assert not body["tools"]
+    assert model in (None, body["model"])
 
 
 def test_summary_of_a_file(telegram, claude):
     telegram.files["file"] = "תמלול מקובץ".encode()
     content = document("transcript.txt", "text/plain")
     run(tap_status(bot.SUMMARY, text=None, **content))
-    assert claude.requests[0][2]["messages"][0]["content"] == "תמלול מקובץ"
+    assert "תמלול מקובץ" in str(claude.requests[0][2]["messages"])
     assert telegram.named("sendMessage")[-1]["text"] == "סיכום קצר"
 
 
@@ -656,8 +666,8 @@ def test_summary_of_a_file(telegram, claude):
     "status, error, text",
     [
         (401, "authentication_error", "לא תקין"),
-        (404, "not_found_error", "לא קיים"),
-        (402, "billing_error", "היתרה"),
+        (404, "not_found_error", "SUMMARY_MODEL"),
+        (429, "rate_limit_error", "מגבלת שימוש"),
         (400, "invalid_request_error", "החזיר שגיאה"),
     ],
 )

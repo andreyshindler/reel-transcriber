@@ -52,14 +52,17 @@ Cookies are a login: never commit or share them. Git ignores `cookies.txt`.
 
 ## Summaries (optional)
 
-With an `ANTHROPIC_API_KEY` in `.env`, transcripts over 1,000 characters get a
-**✨ סיכום** button. Only when you tap it, that transcript is sent to the Claude API,
-which is paid and separate from a Claude subscription. After changing `.env`, run
-`docker compose up -d`.
+Transcripts over 1,000 characters can get a **✨ סיכום** button. It uses Claude Code
+with your own Claude subscription, so there is no separate payment, but summaries count
+towards the limits of your plan. Only when you tap the button, that transcript is sent
+to Anthropic.
 
-`SUMMARY_MODEL` picks the model. The default, Claude Opus 5.6, needs an account with
-the standard 30-day data retention. If a safety filter declines a transcript, the API
-passes the request to another Claude model.
+1. Run `claude setup-token` on a computer with Claude Code, and approve in the browser.
+   The token is valid for a year.
+2. Put it in `.env` as `CLAUDE_CODE_OAUTH_TOKEN`, then run `docker compose up -d`.
+
+The token gives access to your subscription: never commit or share it. Keep the bot
+private too. To let other people use summaries, Anthropic requires an API key instead.
 
 ## Automatic updates
 
