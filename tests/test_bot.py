@@ -543,6 +543,30 @@ def test_cancel_after_a_restart(telegram):
     assert "צריך לשלוח שוב" in telegram.texts()[-1]
 
 
+def test_conversion_shows_its_progress(monkeypatch, long_audio, tmp_path):
+    class RecordingJob(bot.Job):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == "text":
+                shown.append(value)
+
+    shown = []
+    # Read the file at 20 times the speed of playback, to have time to watch.
+    real_popen = subprocess.Popen
+
+    def popen(command, **options):
+        if "-progress" in command:
+            command = [command[0], "-readrate", "20", *command[1:]]
+        return real_popen(command, **options)
+
+    monkeypatch.setattr(bot.subprocess, "Popen", popen)
+    bot.convert(long_audio, tmp_path, bot.VOICE, RecordingJob())
+    percents = [int(text.split()[-1][:-1]) for text in shown if "%" in text]
+    assert len(set(percents)) >= 3
+    assert percents == sorted(percents)
+    assert 0 < percents[0] < 50 < percents[-1] <= 100
+
+
 def test_cancel_stops_ffmpeg(long_audio, tmp_path):
     job = bot.Job()
     job.cancel()

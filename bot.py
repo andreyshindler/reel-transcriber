@@ -303,32 +303,36 @@ def pick_bitrate(audio_format: AudioFormat, seconds: float | None) -> int:
     return min(fits, audio_format.max_bitrate)
 
 
-def run_ffmpeg(args: list[str], job: Job) -> None:
-    with subprocess.Popen(
-        ["ffmpeg", "-nostdin", "-loglevel", "error", *args]
-    ) as ffmpeg:
+def convert(source: Path, workdir: Path, choice: str, job: Job) -> Path:
+    audio_format = FORMATS[choice]
+    seconds = get_duration(source)
+    bitrate = pick_bitrate(audio_format, seconds)
+    output = workdir / f"output{audio_format.suffix}"
+    progress = workdir / "progress.txt"
+    command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-progress", str(progress)]
+    command += ["-i", str(source), "-vn", "-map_metadata", "-1", *audio_format.codec]
+    command += ["-b:a", str(bitrate), "-ac", "1", str(output)]
+    with subprocess.Popen(command) as ffmpeg:
         while ffmpeg.poll() is None:
             if job.cancelled.wait(0.2):
                 ffmpeg.kill()
+            elif seconds and (done := converted_seconds(progress)):
+                job.text = f"מכין את ההקלטה… {min(done / seconds, 1):.0%}"
     job.show(job.text)
     if ffmpeg.returncode:
         raise subprocess.CalledProcessError(ffmpeg.returncode, "ffmpeg")
-
-
-def convert(source: Path, workdir: Path, choice: str, job: Job) -> Path:
-    audio_format = FORMATS[choice]
-    bitrate = pick_bitrate(audio_format, get_duration(source))
-    output = workdir / f"output{audio_format.suffix}"
-    run_ffmpeg(
-        ["-i", str(source), "-vn", "-map_metadata", "-1", *audio_format.codec]
-        + ["-b:a", str(bitrate), "-ac", "1", str(output)],
-        job,
-    )
     size = output.stat().st_size
     log.info("Made %s: %.1f MB at %d kbps", choice, size / 1e6, bitrate // 1000)
     if size > MAX_UPLOAD_BYTES:
         raise UserError("ההקלטה גדולה מדי לטלגרם (מעל 50MB).")
     return output
+
+
+def converted_seconds(progress: Path) -> float:
+    """Read how far ffmpeg got. It adds a report to the file twice a second."""
+    reports = progress.read_text() if progress.exists() else ""
+    times = re.findall(r"^out_time_us=(\d+)$", reports, re.M)
+    return int(times[-1]) / 1e6 if times else 0
 
 
 def find_quiet_point(samples: np.ndarray) -> int:
