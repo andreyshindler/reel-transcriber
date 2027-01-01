@@ -1,12 +1,14 @@
 """Telegram bot: send a video, a link or a recording, get a transcript or audio."""
 
 import asyncio
+import ctypes
 import io
 import logging
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -439,6 +441,46 @@ def transcribe(model: WhisperModel, audio: Path, job: Job) -> str:
     return " ".join(texts).strip()
 
 
+def free_memory() -> None:
+    """Give memory that is no longer used back to the system, not only to Python."""
+    if sys.platform == "linux":
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
+class IdleModel:
+    """Keeps the model in memory only around transcriptions. It takes about 2 GB."""
+
+    def __init__(self, whisper: WhisperModel, idle_seconds: float):
+        self.whisper = whisper
+        self.idle_seconds = idle_seconds
+        self.lock = threading.Lock()
+        self.timer = None
+        self.unload()
+
+    def transcribe(self, audio: Path, job: Job) -> str:
+        if self.timer:
+            self.timer.cancel()
+        with self.lock:
+            try:
+                if not self.whisper.model.model_is_loaded:
+                    job.show("טוען את מודל התמלול…")
+                    started = time.monotonic()
+                    self.whisper.model.load_model()
+                    free_memory()  # loading leaves almost 1 GB behind
+                    log.info("Model loaded in %.1fs", time.monotonic() - started)
+                return transcribe(self.whisper, audio, job)
+            finally:
+                self.timer = threading.Timer(self.idle_seconds, self.unload)
+                self.timer.daemon = True
+                self.timer.start()
+
+    def unload(self) -> None:
+        with self.lock:
+            self.whisper.model.unload_model()
+            free_memory()
+            log.info("Model unloaded")
+
+
 async def summarize(transcript: str) -> str:
     """Summarize with Claude Code, which uses the owner's Claude subscription."""
     result = None
@@ -738,7 +780,7 @@ async def run_job(
         await status.delete()
 
 
-async def do_job(source: Message, choice: str, job: Job, model: WhisperModel) -> None:
+async def do_job(source: Message, choice: str, job: Job, model: IdleModel) -> None:
     media, url = find_media(source), find_url(source)
     if media and url and is_too_big(media):
         media = None
@@ -753,7 +795,7 @@ async def do_job(source: Message, choice: str, job: Job, model: WhisperModel) ->
         await asyncio.to_thread(check_has_audio, audio.path)
 
         if choice == TRANSCRIPT:
-            text = await asyncio.to_thread(transcribe, model, audio.path, job)
+            text = await asyncio.to_thread(model.transcribe, audio.path, job)
             await send_transcript(source, text)
         else:
             job.show("מכין את ההקלטה…")
@@ -782,7 +824,7 @@ class WaitWhenLimited(BaseRateLimiter):
             return await callback(*args, **kwargs)
 
 
-def build_app(token: str, model: WhisperModel) -> Application:
+def build_app(token: str, model: IdleModel) -> Application:
     limiter = WaitWhenLimited()
     app = Application.builder().token(token).rate_limiter(limiter).build()
     app.bot_data.update(model=model, jobs={}, summaries=set())
@@ -821,7 +863,8 @@ def main() -> None:
         cpu_threads=int(os.getenv("WHISPER_THREADS") or 2),
     )
     log.info("Model ready, polling Telegram")
-    build_app(token, model).run_polling(
+    idle_minutes = float(os.getenv("MODEL_IDLE_MINUTES") or 10)
+    build_app(token, IdleModel(model, idle_minutes * 60)).run_polling(
         allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY]
     )
 

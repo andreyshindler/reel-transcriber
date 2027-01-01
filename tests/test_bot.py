@@ -88,7 +88,19 @@ class FakeTelegram(BaseRequest):
 class FakeModel:
     text = "שלום world"
 
+    def __init__(self):
+        self.model = SimpleNamespace(
+            model_is_loaded=True, load_model=self.load, unload_model=self.unload
+        )
+
+    def load(self):
+        self.model.model_is_loaded = True
+
+    def unload(self):
+        self.model.model_is_loaded = False
+
     def transcribe(self, samples, **kwargs):
+        assert self.model.model_is_loaded
         assert len(samples) >= 14000
         segments = (
             SimpleNamespace(text=f" {word}", end=0.5) for word in self.text.split()
@@ -187,7 +199,7 @@ def tap(choice, source, user=OWNER):
 
 def run(*updates, model=None, during=None, on_app=None):
     async def go():
-        app = bot.build_app("1:test", model or FakeModel())
+        app = bot.build_app("1:test", bot.IdleModel(model or FakeModel(), 60))
         if on_app:
             on_app(app)
         async with app:
@@ -514,6 +526,19 @@ class SlowModel(FakeModel):
             raise AssertionError("was not cancelled")
 
         return segments(), SimpleNamespace(language="he")
+
+
+def test_model_is_in_memory_only_around_transcriptions(site):
+    whisper = FakeModel()
+    model = bot.IdleModel(whisper, 0.3)
+    assert not whisper.model.model_is_loaded
+    for _ in range(2):
+        for _ in range(3):  # not unloaded between transcriptions that follow closely
+            assert model.transcribe(site.root / "reel.mp4", bot.Job())
+            time.sleep(0.1)
+            assert whisper.model.model_is_loaded
+        time.sleep(0.5)
+        assert not whisper.model.model_is_loaded
 
 
 def test_cancel_a_running_transcription(telegram, source):

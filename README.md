@@ -103,6 +103,10 @@ To remove the access, delete that line and reload nginx.
 - **Too slow:** set `WHISPER_MODEL=small` or `medium` in `.env`, then run
   `docker compose up -d`. Both are less accurate, above all in Hebrew.
 
+- **Memory:** the model takes about 2 GB, so it stays in memory only for 10 minutes
+  after the last transcription. Loading it again adds a few seconds to the next one.
+  `MODEL_IDLE_MINUTES` in `.env` changes the time.
+
 ## Tests
 
 ```sh
