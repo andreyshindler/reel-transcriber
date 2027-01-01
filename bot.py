@@ -36,9 +36,10 @@ from telegram import (
     Voice,
 )
 from telegram.constants import ChatType, FileSizeLimit
-from telegram.error import BadRequest, NetworkError, TelegramError
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
+    BaseRateLimiter,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -107,7 +108,9 @@ SAMPLE_RATE = 16_000
 # Whisper prepares a whole recording in memory: 100 minutes would need 7.5 GB. In
 # chunks, memory stays the same however long the recording is.
 CHUNK_SECONDS = 300
-PROGRESS_INTERVAL = 3
+# Telegram allows about one change a second in a chat.
+PROGRESS_INTERVAL = 1
+BAR_LENGTH = 12
 # Exists while a job is running. auto-deploy.sh waits for it to go away.
 BUSY_FILE = Path(os.getenv("BUSY_FILE", "/tmp/reel-transcriber-busy"))
 
@@ -218,6 +221,14 @@ def is_too_big(media: Media) -> bool:
     return (media.file_size or 0) > FileSizeLimit.FILESIZE_DOWNLOAD
 
 
+def progress_bar(label: str, done: float) -> str:
+    done = min(done, 1)
+    full = round(done * BAR_LENGTH)
+    # The invisible mark makes the bar fill from the left, also below Hebrew text.
+    bar = "\u200e" + "█" * full + "░" * (BAR_LENGTH - full)
+    return f"{label} {done:.0%}\n{bar}"
+
+
 def clean_title(title: str, author: str | None) -> str:
     title = COUNTERS_RE.sub("", title)
     return title.removesuffix(f" | {author}") if author else title
@@ -227,7 +238,7 @@ def download_audio(url: str, workdir: Path, job: Job) -> Audio:
     def on_progress(progress: dict) -> None:
         total = progress.get("total_bytes") or progress.get("total_bytes_estimate")
         done = progress.get("downloaded_bytes")
-        job.show(f"מוריד… {min(done / total, 1):.0%}" if total and done else "מוריד…")
+        job.show(progress_bar("מוריד…", done / total) if total and done else "מוריד…")
 
     options = {
         "format": "bestaudio/best",
@@ -317,7 +328,7 @@ def convert(source: Path, workdir: Path, choice: str, job: Job) -> Path:
             if job.cancelled.wait(0.2):
                 ffmpeg.kill()
             elif seconds and (done := converted_seconds(progress)):
-                job.text = f"מכין את ההקלטה… {min(done / seconds, 1):.0%}"
+                job.text = progress_bar("מכין את ההקלטה…", done / seconds)
     job.show(job.text)
     if ffmpeg.returncode:
         raise subprocess.CalledProcessError(ffmpeg.returncode, "ffmpeg")
@@ -373,7 +384,7 @@ def read_chunks(audio: Path) -> Iterator[np.ndarray]:
 
 
 def progress_text(done: float, elapsed: float) -> str:
-    text = f"מתמלל… {min(done, 0.99):.0%}"
+    text = progress_bar("מתמלל…", min(done, 0.99))
     minutes = round(elapsed * (1 - done) / done / 60) if done > 0.01 else 0
     if minutes > 1:
         text += f"\nנשארו בערך {minutes} דקות"
@@ -737,8 +748,29 @@ async def do_job(source: Message, choice: str, job: Job, model: WhisperModel) ->
             await send_audio(source, choice, audio._replace(path=output))
 
 
+class WaitWhenLimited(BaseRateLimiter):
+    """When Telegram says that the bot sends too much, wait as asked and try again."""
+
+    async def initialize(self) -> None:
+        pass
+
+    async def shutdown(self) -> None:
+        pass
+
+    async def process_request(
+        self, callback, args, kwargs, endpoint, data, rate_limit_args
+    ):
+        try:
+            return await callback(*args, **kwargs)
+        except RetryAfter as error:
+            log.warning("Telegram asked to wait (%s)", endpoint)
+            await asyncio.sleep(error.retry_after)
+            return await callback(*args, **kwargs)
+
+
 def build_app(token: str, model: WhisperModel) -> Application:
-    app = Application.builder().token(token).build()
+    limiter = WaitWhenLimited()
+    app = Application.builder().token(token).rate_limiter(limiter).build()
     app.bot_data.update(model=model, jobs={}, summaries=set())
     new_message = filters.UpdateType.MESSAGE
     app.add_handler(CommandHandler("start", on_start, filters=new_message))

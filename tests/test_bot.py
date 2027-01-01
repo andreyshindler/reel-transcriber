@@ -9,6 +9,7 @@ import functools
 import http.server
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -37,6 +38,7 @@ class FakeTelegram(BaseRequest):
         self.calls = []
         self.files = {}
         self.failures = {}  # how many times each method should lose its connection
+        self.floods = {}  # how many times each method should be told to wait
 
     read_timeout = 5
 
@@ -53,6 +55,10 @@ class FakeTelegram(BaseRequest):
         if self.failures.get(name):
             self.failures[name] -= 1
             raise NetworkError("Bad Gateway")
+        if self.floods.get(name):
+            self.floods[name] -= 1
+            error = {"ok": False, "description": "Too Many Requests: retry after 1"}
+            return 429, json.dumps({**error, "parameters": {"retry_after": 1}}).encode()
         params = dict(request_data.parameters) if request_data else {}
         if request_data and request_data.multipart_data:
             params["upload"] = next(iter(request_data.multipart_data.values()))
@@ -561,7 +567,7 @@ def test_conversion_shows_its_progress(monkeypatch, long_audio, tmp_path):
 
     monkeypatch.setattr(bot.subprocess, "Popen", popen)
     bot.convert(long_audio, tmp_path, bot.VOICE, RecordingJob())
-    percents = [int(text.split()[-1][:-1]) for text in shown if "%" in text]
+    percents = [int(re.search(r"(\d+)%", text)[1]) for text in shown if "%" in text]
     assert len(set(percents)) >= 3
     assert percents == sorted(percents)
     assert 0 < percents[0] < 50 < percents[-1] <= 100
@@ -591,6 +597,14 @@ def test_progress_failure_does_not_stop_the_job(telegram, source):
     assert telegram.named("sendMessage")[-1]["text"] == FakeModel.text
 
 
+@pytest.mark.parametrize("method", ["sendVoice", "deleteMessage"])
+def test_waits_when_telegram_asks_to(telegram, source, method):
+    telegram.floods = {method: 1}
+    run(tap(bot.VOICE, source))
+    assert len(telegram.named("sendVoice")) == 1
+    assert len(telegram.named("deleteMessage")) == 1
+
+
 def test_chunks_cover_everything_and_cut_in_silence(monkeypatch, tmp_path):
     # 100 seconds of sound with a pause at 50-52, in chunks of at most a minute.
     path = tmp_path / "audio.wav"
@@ -610,9 +624,12 @@ def test_chunks_cover_everything_and_cut_in_silence(monkeypatch, tmp_path):
 
 
 def test_progress_text():
-    assert bot.progress_text(0.5, 600) == "מתמלל… 50%\nנשארו בערך 10 דקות"
-    assert bot.progress_text(0.5, 60) == "מתמלל… 50%"
-    assert bot.progress_text(0, 60) == "מתמלל… 0%"
+    half = "מתמלל… 50%\n\u200e██████░░░░░░"
+    assert bot.progress_text(0.5, 600) == half + "\nנשארו בערך 10 דקות"
+    assert bot.progress_text(0.5, 60) == half
+    assert bot.progress_text(0, 60) == "מתמלל… 0%\n\u200e" + "░" * 12
+    assert bot.progress_text(1, 60) == "מתמלל… 99%\n\u200e" + "█" * 12
+    assert bot.progress_bar("מוריד…", 1.2) == "מוריד… 100%\n\u200e" + "█" * 12
 
 
 # Summaries
