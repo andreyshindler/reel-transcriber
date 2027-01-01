@@ -57,7 +57,7 @@ DEFAULT_MODEL = "ivrit-ai/whisper-large-v3-turbo-ct2"
 MAX_MESSAGE_CHARS = 3500
 COOKIES_FILE = Path(os.getenv("COOKIES_FILE", "/app/cookies.txt"))
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
-# Facebook titles start with counters: "22K views · 464 reactions | Real title"
+# Facebook titles look like "22K views · 464 reactions | Real title | Uploader"
 COUNTERS_RE = re.compile(
     r"^(?:[\d.,]+[KMB]?\s+(?:views?|reactions?|comments?|shares?)\s*[·|]\s*)+", re.I
 )
@@ -218,6 +218,11 @@ def is_too_big(media: Media) -> bool:
     return (media.file_size or 0) > FileSizeLimit.FILESIZE_DOWNLOAD
 
 
+def clean_title(title: str, author: str | None) -> str:
+    title = COUNTERS_RE.sub("", title)
+    return title.removesuffix(f" | {author}") if author else title
+
+
 def download_audio(url: str, workdir: Path, job: Job) -> Audio:
     def on_progress(progress: dict) -> None:
         total = progress.get("total_bytes") or progress.get("total_bytes_estimate")
@@ -230,7 +235,6 @@ def download_audio(url: str, workdir: Path, job: Job) -> Audio:
         "noplaylist": True,
         # A profile, playlist or carousel link must not download everything.
         "playlist_items": "1",
-        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3"}],
         "quiet": True,
         "noprogress": True,
         "progress_hooks": [on_progress],
@@ -246,13 +250,13 @@ def download_audio(url: str, workdir: Path, job: Job) -> Audio:
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=True)
 
-    audio = workdir / "audio.mp3"
-    if not audio.exists():
-        raise yt_dlp.utils.DownloadError("No video or audio found at this link")
     if info.get("entries"):  # the one item taken from a playlist or carousel
         info = info["entries"][0]
-    title = COUNTERS_RE.sub("", info.get("title") or "")
+    if not info.get("requested_downloads"):
+        raise yt_dlp.utils.DownloadError("No video or audio found at this link")
+    audio = Path(info["requested_downloads"][0]["filepath"])
     author = info.get("uploader") or info.get("channel")
+    title = clean_title(info.get("title") or "", author)
     return Audio(audio, title, author or info.get("webpage_url_domain"))
 
 
@@ -715,9 +719,9 @@ async def do_job(source: Message, choice: str, job: Job, model: WhisperModel) ->
         job.show("מוריד…")
         if media:
             audio = await download_media(media, workdir)
-            await asyncio.to_thread(check_has_audio, audio.path)
         else:
             audio = await asyncio.to_thread(download_audio, url, workdir, job)
+        await asyncio.to_thread(check_has_audio, audio.path)
 
         if choice == TRANSCRIPT:
             text = await asyncio.to_thread(transcribe, model, audio.path, job)
@@ -725,6 +729,7 @@ async def do_job(source: Message, choice: str, job: Job, model: WhisperModel) ->
         else:
             job.show("מכין את ההקלטה…")
             output = await asyncio.to_thread(convert, audio.path, workdir, choice, job)
+            job.show("שולח לטלגרם…")
             await send_audio(source, choice, audio._replace(path=output))
 
 

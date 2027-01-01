@@ -423,6 +423,11 @@ def test_silent_video(telegram, site, choice):
     assert "אין קול" in telegram.texts()[-1]
 
 
+def test_silent_link(telegram, site):
+    run(tap(bot.VOICE, message(text=f"{site.url}/silent.mp4")))
+    assert "אין קול" in telegram.texts()[-1]
+
+
 def test_failed_download_is_reported(telegram, site):
     run(tap(bot.VOICE, message(text=f"{site.url}/missing.mp4")))
     assert "לא הצלחתי להוריד" in telegram.texts()[-1]
@@ -746,7 +751,7 @@ def test_cookies_file_is_left_alone(site, tmp_path, cookies):
     workdir = tmp_path / "work"
     workdir.mkdir()
     audio = bot.download_audio(f"{site.url}/reel.mp4", workdir, bot.Job())
-    assert (audio.path.suffix, audio.title) == (".mp3", "reel")
+    assert (audio.path.suffix, audio.title) == (".mp4", "reel")
     if cookies is not None:
         assert bot.COOKIES_FILE.read_text() == cookies
 
@@ -757,10 +762,13 @@ def test_cookies_file_is_left_alone(site, tmp_path, cookies):
         ("22K views · 464 reactions | Макс теряем контроль", "Макс теряем контроль"),
         ("1.2M views · 3 comments | שלום | עולם", "שלום | עולם"),
         ("5 views of Rome", "5 views of Rome"),
+        ("22K views | Стивен Фрай | Цифровой мир", "Стивен Фрай"),
+        ("Цифровой мир", "Цифровой мир"),
     ],
 )
-def test_title_loses_its_counters(title, clean):
-    assert bot.COUNTERS_RE.sub("", title) == clean
+def test_clean_title(title, clean):
+    assert bot.clean_title(title, "Цифровой мир") == clean
+    assert bot.clean_title(clean, None) == clean
 
 
 def test_login_error_mentions_cookies():
