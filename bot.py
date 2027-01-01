@@ -158,6 +158,9 @@ class AudioFormat(NamedTuple):
     # The lowest bitrate is where speech is still clear. Music suffers earlier.
     min_bitrate: int
     max_bitrate: int
+    # Fit into this size too, if that takes no less than this bitrate.
+    small_size: int = 0
+    small_bitrate: int = 0
 
 
 # Telegram shows Ogg/Opus as a voice message, and M4A in its music player, which
@@ -169,6 +172,10 @@ FORMATS = {
         ("-c:a", "libopus", "-vbr", "constrained", "-compression_level", "5"),
         16_000,
         64_000,
+        # Telegram draws the sound wave only for files up to about 1 MB. Bots cannot
+        # send a drawing of their own. This is enough for 4 minutes.
+        1_000_000,
+        30_000,
     ),
     TRACK: AudioFormat(
         ".m4a", ("-c:a", "aac", "-movflags", "+faststart"), 24_000, 96_000
@@ -307,11 +314,18 @@ def pick_bitrate(audio_format: AudioFormat, seconds: float | None) -> int:
     """Pick the best bitrate that keeps the file within Telegram's limit."""
     if not seconds:
         return audio_format.max_bitrate
-    # Leave 10% for the container and for bitrate swings.
-    fits = int(MAX_UPLOAD_BYTES * 8 * 0.9 / seconds)
-    if fits < audio_format.min_bitrate:
+
+    def fitting(size: int) -> int:
+        # Leave 10% for the container and for bitrate swings.
+        return int(size * 8 * 0.9 / seconds)
+
+    bitrate = min(fitting(MAX_UPLOAD_BYTES), audio_format.max_bitrate)
+    if bitrate < audio_format.min_bitrate:
         raise UserError("ההקלטה ארוכה מדי לטלגרם: גם באיכות נמוכה היא מעל 50MB.")
-    return min(fits, audio_format.max_bitrate)
+    small = fitting(audio_format.small_size)
+    if small and small >= audio_format.small_bitrate:
+        bitrate = min(bitrate, small)
+    return bitrate
 
 
 def convert(source: Path, workdir: Path, choice: str, job: Job) -> Path:

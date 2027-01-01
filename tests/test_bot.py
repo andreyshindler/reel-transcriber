@@ -408,6 +408,20 @@ def test_long_recording_is_squeezed_under_the_limit(
     assert limit * 0.7 < size <= limit
 
 
+@pytest.mark.parametrize(
+    "choice, minutes, bitrate",
+    [
+        (bot.VOICE, 1, 64_000),
+        (bot.VOICE, 3, 40_000),
+        (bot.VOICE, 4, 30_000),
+        (bot.VOICE, 5, 64_000),  # too long for a sound wave, so keep the quality
+        (bot.TRACK, 3, 96_000),
+    ],
+)
+def test_short_voice_is_small_enough_for_a_sound_wave(choice, minutes, bitrate):
+    assert bot.pick_bitrate(bot.FORMATS[choice], minutes * 60) == bitrate
+
+
 @pytest.mark.parametrize("choice", [bot.VOICE, bot.TRACK])
 def test_hopelessly_long_recording_is_refused(
     monkeypatch, tmp_path, long_audio, choice
