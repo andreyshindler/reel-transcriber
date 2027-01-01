@@ -89,10 +89,14 @@ each update, without a sound, and one about each problem. To see that messages a
 
 ## Reading the logs remotely
 
-`sudo ./scripts/setup-log-access.sh` publishes the last 500 log lines and the deploy
-log at `/reel-transcriber/logs`, behind a password. It needs nginx with HTTPS on the
+`sudo ./scripts/setup-log-access.sh` publishes the last 500 log lines, the deploy
+log and a day of memory use at `/reel-transcriber/logs`, behind a password. It needs nginx with HTTPS on the
 same server, and prints the one line to add to its configuration. The page is
-read-only and refreshes every minute. The logs include the links people send.
+read-only and refreshes every minute. The logs include the links that failed, and the
+names of the containers and programs that use the most memory, but no transcripts.
+
+On the server, `logs/bot.log` survives updates, and `.deploy/memory.log` has about a
+month of memory use, a line every 5 minutes.
 
 To remove the access, delete that line and reload nginx.
 

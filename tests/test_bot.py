@@ -8,6 +8,7 @@ import asyncio
 import functools
 import http.server
 import json
+import logging
 import os
 import re
 import subprocess
@@ -20,7 +21,7 @@ from types import SimpleNamespace
 import pytest
 import yt_dlp
 from telegram import Update
-from telegram.error import NetworkError
+from telegram.error import BadRequest, NetworkError
 from telegram.ext import Application
 from telegram.request import BaseRequest
 
@@ -528,6 +529,51 @@ class SlowModel(FakeModel):
         return segments(), SimpleNamespace(language="he")
 
 
+def jobs_in(caplog):
+    lines = [text for text in caplog.messages if text.startswith("Job ")]
+    return [re.sub(r"Job \d+ |, \d+s$", "", text) for text in lines]
+
+
+def test_jobs_are_logged(telegram, site, caplog):
+    caplog.set_level("INFO")
+    telegram.files["silent.mp4"] = (site.root / "silent.mp4").read_bytes()
+    run(tap(bot.VOICE, message(text=f"{site.url}/reel.mp4?secret=1")))
+    run(tap(bot.TRANSCRIPT, message(video=video("silent.mp4"))))
+    link, done, upload, failed = jobs_in(caplog)
+    assert (link, done) == ("started: voice of a link to 127.0.0.1", "done")
+    assert upload.startswith("started: transcript of video, ")
+    assert failed == "failed: אין קול בקובץ הזה."
+
+
+def test_connection_problems_take_one_line(telegram, caplog):
+    async def during():
+        await app.process_error(None, NetworkError("Bad Gateway"))
+        await app.process_error(None, BadRequest("Message is too long"))
+
+    app = None
+
+    def keep(built):
+        nonlocal app
+        app = built
+
+    run(during=during, on_app=keep)
+    network, other = [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+    assert "Bad Gateway" in network.message and not network.exc_info
+    assert other.exc_info
+
+
+def test_log_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(bot, "LOG_FILE", tmp_path / "missing" / "bot.log")
+    bot.log_to_file()  # without the mount, for example outside Docker
+    monkeypatch.setattr(bot, "LOG_FILE", tmp_path / "bot.log")
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [logging.StreamHandler()])
+    bot.log_to_file()
+    bot.log.warning("שלום")
+    root.handlers[-1].close()
+    assert "שלום" in bot.LOG_FILE.read_text("utf-8")
+
+
 def test_model_is_in_memory_only_around_transcriptions(site):
     whisper = FakeModel()
     model = bot.IdleModel(whisper, 0.3)
@@ -541,7 +587,9 @@ def test_model_is_in_memory_only_around_transcriptions(site):
         assert not whisper.model.model_is_loaded
 
 
-def test_cancel_a_running_transcription(telegram, source):
+def test_cancel_a_running_transcription(telegram, source, caplog):
+    caplog.set_level("INFO")
+
     async def during():
         await wait_for(lambda: any("מתמלל… " in text for text in telegram.texts()))
         assert bot.BUSY_FILE.exists()
@@ -558,6 +606,7 @@ def test_cancel_a_running_transcription(telegram, source):
     run(tap(bot.TRANSCRIPT, source), model=SlowModel(), during=during, on_app=keep)
     last = telegram.named("editMessageText")[-1]
     assert last["text"] == "בוטל." and "reply_markup" not in last
+    assert jobs_in(caplog)[-1] == "cancelled"
     assert "ביטול" in str(telegram.named("editMessageText")[0]["reply_markup"])
     assert not telegram.named("sendMessage")
     assert not bot.BUSY_FILE.exists()

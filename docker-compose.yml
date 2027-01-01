@@ -10,6 +10,9 @@ services:
     volumes:
       - models:/models
       - ./cookies.txt:/app/cookies.txt:ro
+      - ./logs:/logs
+      # Log in the time of the server, not in UTC.
+      - /etc/localtime:/etc/localtime:ro
     cpus: 2
     # The VPS has 2 CPUs in total. A low share lets the other bots go first
     # when they need CPU, and this one still uses whatever is idle.

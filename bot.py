@@ -13,8 +13,10 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 import numpy as np
 import yt_dlp
@@ -55,6 +57,8 @@ logging.basicConfig(
 # httpx logs every request URL at INFO, and Telegram URLs contain the bot token.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("reel-transcriber")
+# Docker deletes its own log whenever an update replaces the container.
+LOG_FILE = Path(os.getenv("LOG_FILE", "/logs/bot.log"))
 
 DEFAULT_MODEL = "ivrit-ai/whisper-large-v3-turbo-ct2"
 MAX_MESSAGE_CHARS = 3500
@@ -731,6 +735,17 @@ async def show_progress(status: Message, job: Job) -> None:
         await asyncio.sleep(PROGRESS_INTERVAL)
 
 
+def describe(source: Message) -> str:
+    """Say what was sent, for the log: not the link or the name of the file."""
+    media, url = find_media(source), find_url(source)
+    if url and (not media or is_too_big(media)):
+        return f"a link to {urlsplit(url).hostname}"
+    if not media:
+        return "nothing"
+    size = (media.file_size or 0) / 1e6
+    return f"{type(media).__name__.lower()}, {size:.1f} MB"
+
+
 async def run_job(
     source: Message, status: Message, choice: str, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
@@ -740,9 +755,11 @@ async def run_job(
     if key in jobs:  # a double tap arrives twice
         return
     job = jobs[key] = Job(asyncio.current_task())
+    started = time.monotonic()
+    log.info("Job %d started: %s of %s", key[1], choice, describe(source))
     mark_busy(jobs)
     progress = asyncio.create_task(show_progress(status, job))
-    outcome = None
+    outcome, result = None, "interrupted"
     try:
         if choice == TRANSCRIPT:
             if job_lock.locked():
@@ -753,16 +770,19 @@ async def run_job(
                 await do_job(source, choice, job, context.bot_data["model"])
         else:
             await do_job(source, choice, job, context.bot_data["model"])
+        result = "done"
     except asyncio.CancelledError:
         if not job.cancelled.is_set():
             raise
         asyncio.current_task().uncancel()
-        outcome = "בוטל."
+        outcome, result = "בוטל.", "cancelled"
     except Exception as error:
+        result = "failed"
         if job.cancelled.is_set():
-            outcome = "בוטל."
+            outcome, result = "בוטל.", "cancelled"
         elif isinstance(error, UserError):
             outcome = str(error)
+            result = f"failed: {outcome}"
         elif isinstance(error, yt_dlp.utils.YoutubeDLError):
             log.warning("Download failed for %s: %s", find_url(source), error)
             outcome = download_error_text(error)
@@ -774,6 +794,7 @@ async def run_job(
         await asyncio.gather(progress, return_exceptions=True)
         del jobs[key]
         mark_busy(jobs)
+        log.info("Job %d %s, %.0fs", key[1], result, time.monotonic() - started)
     if outcome:
         await status.edit_text(outcome)
     else:
@@ -824,6 +845,15 @@ class WaitWhenLimited(BaseRateLimiter):
             return await callback(*args, **kwargs)
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    error = context.error
+    # BadRequest is a mistake of the bot, although it counts as a NetworkError.
+    if isinstance(error, NetworkError) and not isinstance(error, BadRequest):
+        log.warning("Lost the connection to Telegram for a moment: %s", error)
+    else:
+        log.error("Unexpected error", exc_info=error)
+
+
 def build_app(token: str, model: IdleModel) -> Application:
     limiter = WaitWhenLimited()
     app = Application.builder().token(token).rate_limiter(limiter).build()
@@ -842,10 +872,21 @@ def build_app(token: str, model: IdleModel) -> Application:
     app.add_handler(CallbackQueryHandler(on_cancel, CANCEL, block=False))
     app.add_handler(CallbackQueryHandler(on_summary, SUMMARY, block=False))
     app.add_handler(CallbackQueryHandler(on_choice, block=False))
+    app.add_error_handler(on_error)
     return app
 
 
+def log_to_file() -> None:
+    if LOG_FILE.parent.is_dir():
+        handler = RotatingFileHandler(
+            LOG_FILE, maxBytes=2_000_000, backupCount=2, encoding="utf-8"
+        )
+        handler.setFormatter(logging.getLogger().handlers[0].formatter)
+        logging.getLogger().addHandler(handler)
+
+
 def main() -> None:
+    log_to_file()
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
         raise SystemExit("TELEGRAM_BOT_TOKEN is not set")
