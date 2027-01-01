@@ -333,6 +333,12 @@ def test_voice(telegram, source, tmp_path):
     (sent,) = telegram.named("sendVoice")
     assert is_opus_voice(sent["upload"][1], tmp_path)
     assert int(sent["duration"]) == 1
+    if "text" in source:
+        title, author = sent["caption"].split("\n")
+        assert title == "reel"
+        assert author.startswith("127.0.0.1:")
+    else:  # a video without a name
+        assert "caption" not in sent
     assert not telegram.named("sendMessage")
     assert telegram.named("deleteMessage")
 
@@ -359,6 +365,19 @@ def test_track_is_named_after_an_uploaded_file(telegram, site):
     named = {**video(), "file_name": "הרצאה.mp4"}
     run(tap(bot.TRACK, message(video=named)))
     assert telegram.named("sendAudio")[0]["title"] == "הרצאה"
+
+
+def test_voice_caption_fits_telegram(telegram, tmp_path, long_audio):
+    audio = bot.Audio(long_audio, "א" * 5000, "Someone")
+    sent = []
+
+    async def reply_voice(path, **options):
+        sent.append(options["caption"])
+
+    asyncio.run(
+        bot.send_audio(SimpleNamespace(reply_voice=reply_voice), bot.VOICE, audio)
+    )
+    assert sent == ["א" * 300 + "\nSomeone"]
 
 
 @pytest.fixture(scope="session")

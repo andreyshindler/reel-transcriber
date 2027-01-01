@@ -503,7 +503,12 @@ async def send_audio(message: Message, choice: str, audio: Audio) -> None:
     duration = round(get_duration(audio.path) or 0) or None
     timeouts = {"write_timeout": 120, "read_timeout": 60}
     if choice == VOICE:
-        await message.reply_voice(audio.path, duration=duration, **timeouts)
+        # Telegram shows no title on a voice message, so write it below.
+        lines = [(audio.title or "")[:300], audio.author or ""]
+        caption = "\n".join(line for line in lines if line.strip()) or None
+        await message.reply_voice(
+            audio.path, caption=caption, duration=duration, **timeouts
+        )
         return
     title = audio.title or "הקלטה"
     await message.reply_audio(

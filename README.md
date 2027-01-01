@@ -5,7 +5,8 @@ TikTok, or any site yt-dlp supports), and pick what you get back:
 
 - **📝 תמלול**: the transcript. Transcription runs locally on the CPU with
   faster-whisper. Over 3,500 characters it arrives as `transcript.txt`.
-- **🎙 הודעה קולית**: the sound of the video as a voice message.
+- **🎙 הודעה קולית**: the sound of the video as a voice message, with the title and
+  the name of whoever posted it below.
 - **🎧 נגן**: the sound as an audio file, which opens in Telegram's music player
   and can be moved back and forth.
 
