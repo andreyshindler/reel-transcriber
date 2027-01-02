@@ -104,9 +104,34 @@ class FakeModel:
         assert self.model.model_is_loaded
         assert len(samples) >= 14000
         segments = (
-            SimpleNamespace(text=f" {word}", end=0.5) for word in self.text.split()
+            SimpleNamespace(text=f" {word}", start=0, end=0.5)
+            for word in self.text.split()
         )
         return segments, SimpleNamespace(language="he")
+
+
+class GeneralModel(FakeModel):
+    """Hears two sentences, with a pause between them."""
+
+    language = "en"
+    text = "Hello my good friends. This is {\\b0}a test"
+
+    def detect_language(self, samples, vad_filter):
+        return self.language, 1, []
+
+    def transcribe(self, samples, *, word_timestamps, language, hotwords, **kwargs):
+        assert language == self.language and bool(hotwords) == (language == "en")
+        words = [
+            SimpleNamespace(word=f" {word}", start=n * 0.1, end=n * 0.1 + 0.1)
+            for n, word in enumerate(self.text.split())
+        ]
+        segment = SimpleNamespace(
+            text=f" {self.text}",
+            start=0,
+            end=len(words) * 0.1,
+            words=words if word_timestamps else None,
+        )
+        return iter([segment]), SimpleNamespace(language=self.language)
 
 
 @pytest.fixture(autouse=True)
@@ -116,6 +141,7 @@ def settings(monkeypatch, tmp_path):
     monkeypatch.setattr(bot, "job_lock", asyncio.Lock())
     monkeypatch.setattr(bot, "PROGRESS_INTERVAL", 0.02)
     monkeypatch.setattr(bot, "BUSY_FILE", tmp_path / "busy")
+    monkeypatch.setattr(bot, "load_general_model", lambda job: GeneralModel())
     # Tests must never reach a real Claude account.
     for name in list(os.environ):
         if name.startswith(("ANTHROPIC_", "CLAUDE")):
@@ -509,7 +535,7 @@ def tap_status(choice, message_id=11, **content):
 
 
 async def wait_for(condition):
-    for _ in range(200):
+    for _ in range(500):
         if condition():
             return
         await asyncio.sleep(0.02)
@@ -523,7 +549,7 @@ class SlowModel(FakeModel):
         def segments():
             for _ in range(500):
                 time.sleep(0.01)
-                yield SimpleNamespace(text=" word", end=0.5)
+                yield SimpleNamespace(text=" word", start=0, end=0.5)
             raise AssertionError("was not cancelled")
 
         return segments(), SimpleNamespace(language="he")
@@ -637,14 +663,20 @@ def test_cancel_after_a_restart(telegram):
     assert "צריך לשלוח שוב" in telegram.texts()[-1]
 
 
-def test_conversion_shows_its_progress(monkeypatch, long_audio, tmp_path):
-    class RecordingJob(bot.Job):
-        def __setattr__(self, name, value):
-            super().__setattr__(name, value)
-            if name == "text":
-                shown.append(value)
+class RecordingJob(bot.Job):
+    """Remembers every text that it showed."""
 
-    shown = []
+    def __init__(self):
+        self.shown = []
+        super().__init__()
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "text":
+            self.shown.append(value)
+
+
+def test_conversion_shows_its_progress(monkeypatch, long_audio, tmp_path):
     # Read the file at 20 times the speed of playback, to have time to watch.
     real_popen = subprocess.Popen
 
@@ -654,8 +686,9 @@ def test_conversion_shows_its_progress(monkeypatch, long_audio, tmp_path):
         return real_popen(command, **options)
 
     monkeypatch.setattr(bot.subprocess, "Popen", popen)
-    bot.convert(long_audio, tmp_path, bot.VOICE, RecordingJob())
-    percents = [int(re.search(r"(\d+)%", text)[1]) for text in shown if "%" in text]
+    job = RecordingJob()
+    bot.convert(long_audio, tmp_path, bot.VOICE, job)
+    percents = [int(re.search(r"(\d+)%", text)[1]) for text in job.shown if "%" in text]
     assert len(set(percents)) >= 3
     assert percents == sorted(percents)
     assert 0 < percents[0] < 50 < percents[-1] <= 100
@@ -727,6 +760,8 @@ def test_progress_text():
 def claude(monkeypatch):
     """A local stand-in for the Claude API. The real Claude Code talks to it."""
     state = SimpleNamespace(requests=[], status=200, stop_reason="end_turn")
+    state.answer = lambda text: "סיכום קצר"
+    state.delay = 0
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -748,17 +783,27 @@ def claude(monkeypatch):
                 self.send_header("content-type", "text/event-stream")
             self.send_header("content-length", str(len(reply)))
             self.end_headers()
-            self.wfile.write(reply)
+            try:
+                for line in reply.splitlines(keepends=True):
+                    if b"text_delta" in line:
+                        time.sleep(state.delay)
+                    self.wfile.write(line)
+            except ConnectionError:
+                state.disconnected = True
 
         def events(self):
+            messages = state.requests[-1][2]["messages"]
+            said = next(m["content"] for m in messages if m["role"] == "user")
+            said = said if isinstance(said, str) else said[-1]["text"]
             usage = {"input_tokens": 5, "output_tokens": 5}
             start = {"id": "m", "type": "message", "role": "assistant", "content": []}
             start |= {"model": "m", "stop_reason": None, "usage": usage}
             yield {"type": "message_start", "message": start}
             block = {"type": "text", "text": ""}
             yield {"type": "content_block_start", "index": 0, "content_block": block}
-            delta = {"type": "text_delta", "text": "סיכום קצר"}
-            yield {"type": "content_block_delta", "index": 0, "delta": delta}
+            for line in state.answer(said).splitlines(keepends=True):
+                delta = {"type": "text_delta", "text": line}
+                yield {"type": "content_block_delta", "index": 0, "delta": delta}
             yield {"type": "content_block_stop", "index": 0}
             delta = {"stop_reason": state.stop_reason, "stop_sequence": None}
             yield {"type": "message_delta", "delta": delta, "usage": usage}
@@ -838,6 +883,246 @@ def test_refused_summary_is_explained(telegram, claude):
     assert "לא הסכים" in telegram.texts()[-1]
 
 
+# Translations
+
+
+def translate_lines(text):
+    """Translate numbered subtitles as Claude is asked to."""
+    return re.sub(r"^(\d+)\. .*$", r"\1. שורה \1", text, flags=re.M)
+
+
+@pytest.fixture
+def drawn(monkeypatch):
+    """The subtitles that were given to ffmpeg."""
+    texts = []
+    real = bot.ass_file
+
+    def ass_file(*args):
+        texts.append(real(*args))
+        return texts[-1]
+
+    monkeypatch.setattr(bot, "ass_file", ass_file)
+    return texts
+
+
+def test_translation_is_offered_only_with_a_token(telegram, claude, monkeypatch):
+    link = {"message": message(text="https://example.com/v")}
+    run(link, tap(bot.TRANSLATE, None), tap(bot.BACK, None))
+    offer, menu, back = (p for _, p in telegram.calls if "reply_markup" in p)
+    assert f'"{bot.TRANSLATE}"' in json.dumps(offer)
+    assert bot.SUBTITLES in str(menu) and bot.HEBREW_TEXT in str(menu)
+    assert back["reply_markup"] == offer["reply_markup"]
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
+    run(tap(bot.SUBTITLES, message(text="https://example.com/v")))
+    assert "לא מוגדר" in telegram.texts()[-1]
+
+
+def test_subtitles(telegram, source, claude, drawn, tmp_path):
+    claude.answer = translate_lines
+    run(tap(bot.SUBTITLES, source))
+    (sent,) = telegram.named("sendVideo")
+    path = tmp_path / "sent.mp4"
+    path.write_bytes(sent["upload"][1])
+    bot.check_has_audio(path)
+    assert bot.get_picture_size(path) == (64, 64)
+    assert bot.get_duration(path) == pytest.approx(1, abs=0.1)
+    assert (int(sent["width"]), int(sent["height"])) == (64, 64)
+    assert sent["caption"].endswith("מתורגם מאנגלית")
+    ((_, _, body),) = claude.requests
+    asked = "1. Hello my good friends.\\n2. This is"
+    assert asked in json.dumps(body["messages"], ensure_ascii=False)
+    (script,) = drawn
+    assert re.findall(r"^Dialogue: (.*)$", script, re.M) == [
+        "0:00:00.00,0:00:00.40,Default,\u200fשורה 1",
+        "0:00:00.40,0:00:01.50,Default,\u200fשורה 2",
+    ]
+    assert telegram.named("deleteMessage")
+
+
+def test_hebrew_video_is_not_translated(telegram, source, claude, drawn, monkeypatch):
+    monkeypatch.setattr(GeneralModel, "language", "he")
+    run(tap(bot.SUBTITLES, source))
+    (sent,) = telegram.named("sendVideo")
+    assert "מתורגם" not in str(sent.get("caption"))
+    # Nothing that is said can work as a command to libass.
+    assert "This is (/b0)a test" in drawn[0]
+    run(tap(bot.HEBREW_TEXT, source))
+    assert telegram.named("sendMessage")[-1]["text"] == GeneralModel.text
+    assert not claude.requests
+
+
+def test_translated_text(telegram, source, claude, monkeypatch):
+    claude.answer = lambda text: "שלום לכולם"
+    run(tap(bot.HEBREW_TEXT, source))
+    sent = telegram.named("sendMessage")[-1]
+    assert sent["text"] == "שלום לכולם\n\n(מתורגם מאנגלית)"
+    monkeypatch.setattr(GeneralModel, "language", "xx")
+    run(tap(bot.HEBREW_TEXT, source))
+    assert telegram.named("sendMessage")[-1]["text"].endswith("(תרגום אוטומטי)")
+
+
+def test_long_text_is_translated_in_parts(claude, monkeypatch):
+    monkeypatch.setattr(bot, "PART_CHARS", 20)
+    cues = [bot.Cue(0, 1, f"Sentence number {n}.") for n in range(5)]
+    claude.answer = lambda text: text.replace("Sentence number", "משפט")
+    text = asyncio.run(bot.translate_text(cues, bot.Job()))
+    assert text.split("\n\n") == ["משפט 0. משפט 1.", "משפט 2. משפט 3.", "משפט 4."]
+
+
+def test_incomplete_translation_is_asked_for_again(telegram, source, claude, drawn):
+    answers = ["1. רק אחת", "הנה:\n1. אחת\n2. שתיים"]
+    claude.answer = lambda text: answers[len(claude.requests) - 1]
+    run(tap(bot.SUBTITLES, source))
+    assert len(claude.requests) == 2
+    assert "אחת" in drawn[0] and "שתיים" in drawn[0]
+    claude.answer = lambda text: "1. רק אחת"
+    run(tap(bot.SUBTITLES, source))
+    assert "לא יצא שלם" in telegram.texts()[-1]
+    assert len(telegram.named("sendVideo")) == 1
+
+
+def test_translation_shows_progress_and_can_be_cancelled(telegram, source, claude):
+    async def during():
+        await wait_for(lambda: any("מתרגם… 50%" in t for t in telegram.texts()))
+        await app.process_update(
+            Update.de_json({"update_id": 9, **tap_status(bot.CANCEL)}, app.bot)
+        )
+        await wait_for(lambda: telegram.texts()[-1] == "בוטל.")
+
+    app = None
+
+    def keep(built):
+        nonlocal app
+        app = built
+
+    claude.answer = translate_lines
+    claude.delay = 2
+    run(tap(bot.SUBTITLES, source), during=during, on_app=keep)
+    assert not telegram.named("sendVideo")
+    assert not bot.job_lock.locked()
+
+
+def test_hanging_request_ends(telegram, source, claude, monkeypatch):
+    monkeypatch.setattr(bot, "CLAUDE_TIMEOUT", 1)
+    claude.delay = 20
+    run(tap(bot.HEBREW_TEXT, source))
+    assert "משהו השתבש" in telegram.texts()[-1]
+    assert not bot.job_lock.locked()
+
+
+def test_no_speech_and_no_picture(telegram, site, claude, monkeypatch, tmp_path):
+    telegram.files["reel.mp4"] = (site.root / "reel.mp4").read_bytes()
+    monkeypatch.setattr(GeneralModel, "text", "")
+    for choice in (bot.SUBTITLES, bot.HEBREW_TEXT):
+        run(tap(choice, message(video=video())))
+        assert "לא נמצא דיבור" in telegram.texts()[-1]
+    sound = tmp_path / "sound.m4a"
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-i", str(site.root / "reel.mp4"), "-vn"]
+        + [str(sound)],
+        check=True,
+    )
+    telegram.files["sound"] = sound.read_bytes()
+    run(tap(bot.SUBTITLES, message(video=video("sound"))))
+    assert "אין תמונה" in telegram.texts()[-1]
+    assert not claude.requests
+
+
+def test_long_video_gets_no_subtitles(telegram, site, claude, monkeypatch):
+    data = {"@context": "https://schema.org", "@type": "VideoObject", "name": "Long"}
+    data |= {"contentUrl": f"{site.url}/reel.mp4", "duration": "PT20M"}
+    page = f'<script type="application/ld+json">{json.dumps(data)}</script>'
+    (site.root / "long.html").write_text(page)
+    run(tap(bot.SUBTITLES, message(text=f"{site.url}/long.html")))
+    assert "עד 10 דקות" in telegram.texts()[-1]
+    telegram.files["reel.mp4"] = (site.root / "reel.mp4").read_bytes()
+    monkeypatch.setattr(bot, "MAX_SUBTITLES_SECONDS", -1)
+    run(tap(bot.SUBTITLES, message(video=video())))
+    assert "עד 10 דקות" in telegram.texts()[-1]
+
+
+def test_picture_and_sound_in_separate_files(site, tmp_path):
+    folder = site.root / "dash"
+    folder.mkdir(exist_ok=True)
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-y", "-i", str(site.root / "reel.mp4")]
+        + ["-f", "dash", str(folder / "reel.mpd")],
+        check=True,
+    )
+    job = RecordingJob()
+    video = bot.download(f"{site.url}/dash/reel.mpd", tmp_path, job, picture=True)
+    bot.check_has_audio(video.path)
+    assert bot.get_picture_size(video.path) == (64, 64)
+    percents = [int(re.search(r"(\d+)%", t)[1]) for t in job.shown if "%" in t]
+    assert percents == sorted(percents) and percents[-1] == 100
+
+
+@pytest.mark.parametrize(
+    "size, rotation, seconds, expected",
+    [
+        ("1080x1920", 0, 60, (720, 1280)),
+        ("1920x1080", 90, 60, (720, 1280)),  # how phones save a vertical video
+        ("1920x1080", 0, 600, (854, 480)),
+        ("406x720", 0, 600, (406, 720)),
+    ],
+)
+def test_picture_fits_telegram(
+    monkeypatch, tmp_path, size, rotation, seconds, expected
+):
+    plain, turned = tmp_path / "plain.mp4", tmp_path / "turned.mp4"
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-f", "lavfi"]
+        + ["-i", f"testsrc=duration=0.5:size={size}:rate=10"]
+        + ["-f", "lavfi", "-i", "sine=duration=0.5", str(plain)],
+        check=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-display_rotation", str(rotation)]
+        + ["-i", str(plain), "-c", "copy", str(turned)],
+        check=True,
+    )
+    monkeypatch.setattr(bot, "get_duration", lambda path: seconds)
+    cues = [bot.Cue(0, 0.5, "שלום")]
+    output = bot.burn_subtitles(turned, cues, tmp_path, bot.Job())
+    assert bot.get_picture_size(output) == expected
+
+
+def test_make_subtitles():
+    def said(*words):
+        return [bot.Cue(start, end, f" {text}") for start, end, text in words]
+
+    def texts(words):
+        return [cue.text for cue in bot.make_subtitles(words)]
+
+    # A short answer stays with what follows, and a pause divides.
+    words = said((0, 0.2, "Yes."), (0.3, 0.5, "Maybe"), (2, 2.2, "later"))
+    assert texts(words) == ["Yes. Maybe", "later"]
+    first, last = bot.make_subtitles(words)
+    assert first.end == pytest.approx(1.2) and last.end == pytest.approx(2.9)
+    many = said(*((n * 0.3, n * 0.3 + 0.3, "word") for n in range(100)))
+    subtitles = bot.make_subtitles(many)
+    assert " ".join(cue.text for cue in subtitles) == " ".join(["word"] * 100)
+    for cue, following in zip(subtitles, subtitles[1:], strict=False):
+        assert len(cue.text) <= bot.SUBTITLE_CHARS and cue.end <= following.start + 1e-6
+    assert texts([]) == []
+
+
+def test_only_one_model_is_in_memory(site, monkeypatch):
+    def load(job):
+        assert not whisper.model.model_is_loaded
+        return GeneralModel()
+
+    monkeypatch.setattr(bot, "load_general_model", load)
+    whisper = FakeModel()
+    model = bot.IdleModel(whisper, 60)
+    path = site.root / "reel.mp4"
+    assert model.transcribe(path, bot.Job()).text == FakeModel.text
+    assert whisper.model.model_is_loaded
+    heard = model.transcribe_any_language(path, bot.Job(), by_word=False)
+    assert heard.text == GeneralModel.text
+    assert model.transcribe(path, bot.Job()).text == FakeModel.text
+
+
 # Deployment
 
 
@@ -879,7 +1164,7 @@ def test_cookies_file_is_left_alone(site, tmp_path, cookies):
         bot.COOKIES_FILE.chmod(0o444)
     workdir = tmp_path / "work"
     workdir.mkdir()
-    audio = bot.download_audio(f"{site.url}/reel.mp4", workdir, bot.Job())
+    audio = bot.download(f"{site.url}/reel.mp4", workdir, bot.Job())
     assert (audio.path.suffix, audio.title) == (".mp4", "reel")
     if cookies is not None:
         assert bot.COOKIES_FILE.read_text() == cookies

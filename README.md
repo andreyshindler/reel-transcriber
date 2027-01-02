@@ -10,6 +10,8 @@ TikTok, or any site yt-dlp supports), and pick what you get back:
   because Telegram draws the sound wave only for small files.
 - **🎧 נגן**: the sound as an audio file, which opens in Telegram's music player
   and can be moved back and forth.
+- **🇮🇱 תרגום לעברית**: the video with Hebrew subtitles drawn on it (up to 10 minutes),
+  or what is said in it as Hebrew text. This needs a Claude subscription, see below.
 
 Voice messages and audio files, including ones saved from WhatsApp, are transcribed
 right away.
@@ -52,19 +54,23 @@ If Instagram refuses a download, give the bot a login:
 
 Cookies are a login: never commit or share them. Git ignores `cookies.txt`.
 
-## Summaries (optional)
+## Summaries and translations (optional)
 
-Transcripts over 1,000 characters can get a **✨ סיכום** button. It uses Claude Code
-with your own Claude subscription, so there is no separate payment, but summaries count
-towards the limits of your plan. Only when you tap the button, that transcript is sent
-to Anthropic.
+Transcripts over 1,000 characters can get a **✨ סיכום** button, and videos a
+**🇮🇱 תרגום לעברית** button. They use Claude Code with your own Claude subscription, so
+there is no separate payment, but they count towards the limits of your plan. Only when
+you tap the button, that transcript is sent to Anthropic.
+
+The default model is meant for Hebrew and garbles other languages, so translations use
+a general one. It is downloaded the first time (about 1.6 GB), and leaves memory right
+after each transcription.
 
 1. Run `docker exec -it reel-transcriber claude setup-token`, open the link it shows,
    and paste the code back. The token is valid for a year.
 2. Put it in `.env` as `CLAUDE_CODE_OAUTH_TOKEN`, then run `docker compose up -d`.
 
 The token gives access to your subscription: never commit or share it. Keep the bot
-private too. To let other people use summaries, Anthropic requires an API key instead.
+private too. To let other people use these buttons, Anthropic requires an API key instead.
 
 ## Automatic updates
 

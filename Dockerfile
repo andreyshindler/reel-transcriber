@@ -1,11 +1,14 @@
 FROM python:3.12-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg fonts-noto-core \
     && rm -rf /var/lib/apt/lists/*
 
 ENV HF_HOME=/models \
     PYTHONUNBUFFERED=1
+
+# The font of the subtitles. Without it they would be drawn as empty boxes.
+RUN test -f /usr/share/fonts/truetype/noto/NotoSansHebrew-Bold.ttf
 
 WORKDIR /app
 COPY requirements.txt .
