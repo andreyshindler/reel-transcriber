@@ -15,6 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import aclosing
+from itertools import pairwise
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import NamedTuple
@@ -187,6 +188,8 @@ TOO_LONG_FOR_SUBTITLES = (
     "כתוביות אפשר להכין לסרטון של עד 10 דקות. "
     "לסרטון ארוך יותר אפשר לשלוח שוב ולבחור טקסט בעברית."
 )
+# The word that is being said: yellow, written as blue, green and red.
+SPOKEN_COLOR = "&H33D6FF&"
 SUBTITLE_CHARS = 70
 SUBTITLE_SECONDS = 6
 
@@ -245,6 +248,8 @@ class Cue(NamedTuple):
     start: float
     end: float
     text: str
+    # When each word in the text begins, if that is known.
+    words: tuple[float, ...] = ()
 
 
 class Transcript(NamedTuple):
@@ -709,7 +714,10 @@ def make_subtitles(words: list[Cue]) -> list[Cue]:
     def finish() -> None:
         text = "".join(word.text for word in line).strip()
         if text:
-            subtitles.append(Cue(line[0].start, line[-1].end, text))
+            # Whisper can split a word. Only the first part has a space before it.
+            starts = [w.start for w in line[1:] if w.text[:1].isspace()]
+            starts = (line[0].start, *starts)
+            subtitles.append(Cue(line[0].start, line[-1].end, text, starts))
         line.clear()
 
     for word in words:
@@ -727,14 +735,17 @@ def make_subtitles(words: list[Cue]) -> list[Cue]:
         line.append(word)
     if line:
         finish()
-
-    # Leave each one a little longer on the screen, if the next one allows it.
-    for n, subtitle in enumerate(subtitles):
-        end = subtitle.end + 0.7
-        if n + 1 < len(subtitles):
-            end = max(subtitle.end, min(end, subtitles[n + 1].start))
-        subtitles[n] = subtitle._replace(end=end)
     return subtitles
+
+
+def word_starts(subtitle: Cue) -> list[float]:
+    """Return when each word begins. In a translation that is a guess by length."""
+    words = subtitle.text.split()
+    if len(subtitle.words) == len(words):
+        return list(subtitle.words)
+    lengths = [len(word) + 1 for word in words]
+    pace = (subtitle.end - subtitle.start) / sum(lengths)
+    return [subtitle.start + pace * sum(lengths[:n]) for n in range(len(words))]
 
 
 def ass_time(seconds: float) -> str:
@@ -763,12 +774,25 @@ def ass_file(subtitles: list[Cue], width: int, height: int) -> str:
         "[Events]",
         "Format: Start, End, Style, Text",
     ]
-    for start, end, text in subtitles:
+    for n, subtitle in enumerate(subtitles):
+        # Leave each one a little longer on the screen, if the next one allows it.
+        end = subtitle.end + 0.7
+        if n + 1 < len(subtitles):
+            end = max(subtitle.end, min(end, subtitles[n + 1].start))
         # These characters are commands in this format.
-        text = text.translate(str.maketrans("{}\\\n", "()/ "))
-        # The mark makes a line that starts with an English word run from the right.
-        times = f"{ass_time(start)},{ass_time(end)}"
-        lines.append(f"Dialogue: {times},Default,\u200f{text}")
+        text = subtitle.text.translate(str.maketrans("{}\\\n", "()/ "))
+        words = text.split()
+        # One line for each word that is said, which shows all of them and marks it.
+        changes = [*map(ass_time, word_starts(subtitle)), ass_time(end)]
+        for spoken, (start, stop) in enumerate(pairwise(changes)):
+            if start == stop:
+                continue
+            marked = [*words]
+            marked[spoken] = f"{{\\1c{SPOKEN_COLOR}}}{words[spoken]}{{\\r}}"
+            # The mark at the start makes a line that starts with an English word run
+            # from the right.
+            line = " ".join(marked)
+            lines.append(f"Dialogue: {start},{stop},Default,\u200f{line}")
     return "\n".join(lines) + "\n"
 
 

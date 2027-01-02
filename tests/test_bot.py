@@ -917,6 +917,15 @@ def test_translation_is_offered_only_with_a_token(telegram, claude, monkeypatch)
     assert "לא מוגדר" in telegram.texts()[-1]
 
 
+def spoken_words(script):
+    """The lines that are shown, with the marked word in brackets."""
+    lines = re.findall(r"^Dialogue: (.*?),(.*?),Default,\u200f(.*)$", script, re.M)
+    return [
+        (start, end, re.sub(r"\{\\1c&H33D6FF&\}(.*?)\{\\r\}", r"[\1]", text))
+        for start, end, text in lines
+    ]
+
+
 def test_subtitles(telegram, source, claude, drawn, tmp_path):
     claude.answer = translate_lines
     run(tap(bot.SUBTITLES, source))
@@ -932,9 +941,11 @@ def test_subtitles(telegram, source, claude, drawn, tmp_path):
     asked = "1. Hello my good friends.\\n2. This is"
     assert asked in json.dumps(body["messages"], ensure_ascii=False)
     (script,) = drawn
-    assert re.findall(r"^Dialogue: (.*)$", script, re.M) == [
-        "0:00:00.00,0:00:00.40,Default,\u200fשורה 1",
-        "0:00:00.40,0:00:01.50,Default,\u200fשורה 2",
+    assert spoken_words(script) == [
+        ("0:00:00.00", "0:00:00.29", "[שורה] 1"),
+        ("0:00:00.29", "0:00:00.40", "שורה [1]"),
+        ("0:00:00.40", "0:00:00.69", "[שורה] 2"),
+        ("0:00:00.69", "0:00:01.50", "שורה [2]"),
     ]
     assert telegram.named("deleteMessage")
 
@@ -945,7 +956,8 @@ def test_hebrew_video_is_not_translated(telegram, source, claude, drawn, monkeyp
     (sent,) = telegram.named("sendVideo")
     assert "מתורגם" not in str(sent.get("caption"))
     # Nothing that is said can work as a command to libass.
-    assert "This is (/b0)a test" in drawn[0]
+    spoken = spoken_words(drawn[0])
+    assert ("0:00:00.60", "0:00:00.70", "This is [(/b0)a] test") in spoken
     run(tap(bot.HEBREW_TEXT, source))
     assert telegram.named("sendMessage")[-1]["text"] == GeneralModel.text
     assert not claude.requests
@@ -1097,8 +1109,15 @@ def test_make_subtitles():
     # A short answer stays with what follows, and a pause divides.
     words = said((0, 0.2, "Yes."), (0.3, 0.5, "Maybe"), (2, 2.2, "later"))
     assert texts(words) == ["Yes. Maybe", "later"]
-    first, last = bot.make_subtitles(words)
-    assert first.end == pytest.approx(1.2) and last.end == pytest.approx(2.9)
+    script = bot.ass_file(bot.make_subtitles(words), 720, 1280)
+    assert spoken_words(script) == [  # each stays for a moment after it is said
+        ("0:00:00.00", "0:00:00.30", "[Yes.] Maybe"),
+        ("0:00:00.30", "0:00:01.20", "Yes. [Maybe]"),
+        ("0:00:02.00", "0:00:02.90", "[later]"),
+    ]
+    # Whisper can split a word into parts.
+    (cue,) = bot.make_subtitles([*said((0, 1, "ב")), bot.Cue(1, 2, "-5")])
+    assert cue.text == "ב-5" and bot.word_starts(cue) == [0]
     many = said(*((n * 0.3, n * 0.3 + 0.3, "word") for n in range(100)))
     subtitles = bot.make_subtitles(many)
     assert " ".join(cue.text for cue in subtitles) == " ".join(["word"] * 100)

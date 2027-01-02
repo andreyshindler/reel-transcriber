@@ -11,7 +11,7 @@ TikTok, or any site yt-dlp supports), and pick what you get back:
 - **🎧 נגן**: the sound as an audio file, which opens in Telegram's music player
   and can be moved back and forth.
 - **🇮🇱 תרגום לעברית**: the video with Hebrew subtitles drawn on it (up to 10 minutes),
-  or what is said in it as Hebrew text. This needs a Claude subscription, see below.
+  which mark each word as it is said, or what is said in it as Hebrew text. This needs a Claude subscription, see below.
 
 Voice messages and audio files, including ones saved from WhatsApp, are transcribed
 right away.
